@@ -345,6 +345,7 @@ class ProtocolClient {
     if (connection_) {
       connection_->request_close(
           Status(ErrorCode::ConnectionClosed, "the test client is closing the connection"));
+      connection_->join();
       connection_.reset();
     }
   }
@@ -719,6 +720,26 @@ inline void await_true(const af_test::TestContext& context, std::string_view pha
   context.phase(phase);
   while (!predicate()) {
   }
+}
+
+/// Wait until a worker that was just started is Ready, and hold it still from
+/// then on: the next assignment reaches it and stays in flight. Registration and
+/// readiness each advance the revision once.
+inline void freeze_ready_worker(const af_test::TestContext& context, ProtocolClient& controller,
+                                const ChildProcess& worker, std::uint64_t revision_before) {
+  await_true(context, "CONNECT", [&] {
+    require_running(context, worker, "the worker");
+    const Result<StatisticsDetailMessage> observed = query_statistics(context, controller);
+    return observed.ok() && observed.value().revision >= revision_before + 2u;
+  });
+  AF_DIST_REQUIRE(context, af_test::freeze_process(worker.pid()), "the worker cannot be frozen");
+}
+
+[[nodiscard]] inline std::uint64_t current_revision(const af_test::TestContext& context,
+                                                    ProtocolClient& controller) {
+  const Result<StatisticsDetailMessage> observed = query_statistics(context, controller);
+  AF_DIST_REQUIRE_OK(context, observed);
+  return observed.value().revision;
 }
 
 // ---------------------------------------------------------------------------

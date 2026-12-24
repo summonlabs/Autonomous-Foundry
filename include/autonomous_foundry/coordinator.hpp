@@ -100,7 +100,8 @@ class AUTONOMOUS_FOUNDRY_API FoundryCoordinator {
   [[nodiscard]] CoordinatorEpoch epoch() const;
   [[nodiscard]] FoundryRunId run() const;
   [[nodiscard]] FoundryCore& core() noexcept { return *core_; }
-  [[nodiscard]] const CoordinatorStatistics& statistics() const noexcept { return statistics_; }
+  /// A copy of the counters as they are now.
+  [[nodiscard]] CoordinatorStatistics statistics() const;
   [[nodiscard]] bool shutting_down() const noexcept { return shutting_down_.load(); }
 
   /// Force a durable snapshot now. Used by tests and by the CLI.
@@ -116,7 +117,6 @@ class AUTONOMOUS_FOUNDRY_API FoundryCoordinator {
   std::shared_ptr<Impl> impl_;
   std::unique_ptr<FoundryCore> core_;
   std::uint16_t port_{0};
-  CoordinatorStatistics statistics_{};
   std::atomic<bool> shutting_down_{false};
 };
 

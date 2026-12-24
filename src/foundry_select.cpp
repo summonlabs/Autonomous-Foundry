@@ -4,11 +4,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "autonomous_foundry/hash.hpp"
+#include "autonomous_foundry/limits.hpp"
 
 namespace autonomous_foundry {
 namespace {
@@ -29,56 +31,63 @@ void append_u64(std::string& target, std::string_view key, std::uint64_t value) 
   target.push_back(';');
 }
 
+/// Scores and weights are finite, but their products and sums need not be. An
+/// ordering needs a number for every candidate.
+[[nodiscard]] double finite(double value) {
+  if (std::isfinite(value)) {
+    return value;
+  }
+  const double limit = std::numeric_limits<double>::max();
+  return value != value ? 0.0 : (value > 0.0 ? limit : -limit);
+}
+
 /// Numeric value a ranking factor contributes for one candidate.
 struct FactorSample {
   bool available{false};
   double raw{0.0};
 };
 
+/// `settled` holds the complete authoritative record of every declared
+/// requirement, in the order the task declares them, or a null pointer. Nothing
+/// else counts: not a worker's own claim, not an undeclared evaluator, and not
+/// evidence about an earlier candidate generation.
 FactorSample sample_factor(RankingFactorKind kind, const CandidateRecord& candidate,
-                           const std::vector<EvaluationRecord>& evaluations,
-                           const TaskSpec& task, std::size_t complete_requirements) {
+                           const std::vector<const EvaluationRecord*>& settled,
+                           const EvaluationRecord* performance, const TaskSpec& task,
+                           std::size_t complete_requirements) {
   FactorSample sample;
   switch (kind) {
     case RankingFactorKind::QualityScore: {
       double total = 0.0;
+      double weights = 0.0;
       std::size_t scored = 0;
-      for (const EvaluationRecord& record : evaluations) {
-        if (record.requirement_class != RequirementClass::Optional) {
+      for (std::size_t index = 0; index < task.requirements.size(); ++index) {
+        const EvaluationRequirement& requirement = task.requirements[index];
+        if (requirement.requirement_class != RequirementClass::Optional) {
           continue;
         }
-        if (!record.complete || !record.has_score) {
+        weights += requirement.ranking_weight;
+        const EvaluationRecord* record = settled[index];
+        if (record == nullptr || !record->has_score ||
+            (requirement.has_score_floor && record->score < requirement.score_floor)) {
           continue;
         }
-        total += record.score;
+        total += requirement.ranking_weight * record->score;
         ++scored;
       }
-      std::size_t optional_count = 0;
-      for (const EvaluationRequirement& requirement : task.requirements) {
-        if (requirement.requirement_class == RequirementClass::Optional) {
-          ++optional_count;
-        }
-      }
-      if (optional_count == 0) {
+      if (!(weights > 0.0)) {
         sample.available = false;
         sample.raw = 0.0;
         return sample;
       }
       sample.available = scored != 0;
-      sample.raw = total / static_cast<double>(optional_count);
+      sample.raw = finite(total / weights);
       return sample;
     }
     case RankingFactorKind::EfficiencyScore: {
-      for (const EvaluationRecord& record : evaluations) {
-        if (record.evaluator_key != "performance") {
-          continue;
-        }
-        if (!record.complete || !record.has_score) {
-          continue;
-        }
+      if (performance != nullptr && performance->has_score) {
         sample.available = true;
-        sample.raw = record.score;
-        return sample;
+        sample.raw = performance->score;
       }
       return sample;
     }
@@ -208,33 +217,14 @@ void FoundryCore::Impl::store_prepared_selection_locked(const SelectionDecision&
   selections_[decision.population] = decision;
 }
 
-Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
-  std::unique_lock lock(impl_->mutex);
-
-  PopulationRecord* population = impl_->population_locked(id);
-  if (population == nullptr) {
-    return Status(ErrorCode::UnknownIdentity, "population " + id.to_string() + " does not exist");
-  }
-  if (population->state == PopulationState::RevalidationRequired) {
-    return Status(ErrorCode::RevalidationRequired,
-                  "population " + id.to_string() +
-                      " requires revalidation before it may select");
-  }
-  if (population->state != PopulationState::Running &&
-      population->state != PopulationState::Evaluating &&
-      population->state != PopulationState::Selecting &&
-      population->state != PopulationState::Advancing) {
-    return Status(ErrorCode::IllegalStateTransition,
-                  "population " + id.to_string() + " is " +
-                      std::string(population_state_name(population->state)) +
-                      " and cannot select");
-  }
-
-  const TaskSpec* task = impl_->task_locked(population->task);
+Result<SelectionDecision> FoundryCore::Impl::derive_selection_locked(
+    const PopulationRecord& source) const {
+  const PopulationRecord* const population = &source;
+  const TaskSpec* task = task_locked(population->task);
   if (task == nullptr) {
     return Status(ErrorCode::UnknownIdentity, "population task is missing");
   }
-  const FoundryPolicy* policy = impl_->policy_locked(population->policy);
+  const FoundryPolicy* policy = policy_locked(population->policy);
   if (policy == nullptr) {
     return Status(ErrorCode::UnknownIdentity, "population policy is missing");
   }
@@ -246,14 +236,13 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
   decision.task_generation = task->generation;
   decision.policy = policy->id;
   decision.policy_generation = policy->generation;
-  decision.coordinator_epoch = impl_->epoch_;
+  decision.coordinator_epoch = epoch_;
   decision.state = SelectionDecisionState::Prepared;
 
   std::vector<CandidateRecord> participants;
-  std::vector<EvaluationRecord> evidence;
 
-  for (const CandidateId candidate_id : impl_->ordered_candidates_locked(id)) {
-    CandidateRecord* candidate = impl_->candidate_locked(candidate_id);
+  for (const CandidateId candidate_id : ordered_candidates_locked(population->id)) {
+    const CandidateRecord* candidate = candidate_locked(candidate_id);
     if (candidate == nullptr) {
       ExclusionEntry entry;
       entry.candidate = candidate_id;
@@ -331,14 +320,12 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
     // Stage: required evidence and hard constraints. A hard gate is evaluated
     // before ranking, so a high soft score cannot rescue a failed gate.
     bool eligible = true;
-    const std::vector<EvaluationRecord> candidate_records =
-        impl_->evaluations_for_locked(candidate->id);
     for (const EvaluationRequirement& requirement : task->requirements) {
       if (requirement.requirement_class != RequirementClass::Mandatory) {
         continue;
       }
       const EvaluationRecord* record =
-          impl_->requirement_record_locked(*candidate, requirement.evaluator_key);
+          requirement_record_locked(*candidate, requirement.evaluator_key);
       if (record == nullptr) {
         // SelectionPolicy::require_complete_mandatory answers exactly one
         // question: whether a mandatory gate that has no complete authoritative
@@ -403,9 +390,6 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
     // depend on completeness either - the canonical state digest covers the
     // evidence set a decision was derived from, whatever its size.
     participants.push_back(*candidate);
-    for (const EvaluationRecord& record : candidate_records) {
-      evidence.push_back(record);
-    }
   }
 
   // Stage: policy feasibility, then ranking.
@@ -415,8 +399,8 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
   // revalidates against exactly that set, so a decision derived from a smaller
   // participant list could never be committed - and, conversely, an excluded
   // candidate can never be mistaken for a change of state.
-  const Impl::SelectionCanonicalInputs canonical =
-      impl_->selection_canonical_inputs_locked(population->id);
+  const SelectionCanonicalInputs canonical =
+      selection_canonical_inputs_locked(population->id);
 
   if (participants.empty()) {
     decision.state = SelectionDecisionState::Impossible;
@@ -424,10 +408,6 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
         "no candidate satisfied every mandatory gate; ranking was not entered";
     decision.canonical_state_digest = compute_selection_state_digest(
         *population, *task, *policy, canonical.candidates, canonical.evaluations);
-    impl_->store_prepared_selection_locked(decision);
-    impl_->statistics_.selections_prepared += 1;
-    AF_TRY(impl_->set_population_state_locked(*population, PopulationState::Selecting,
-                                              "selection prepared with no eligible candidate"));
     return decision;
   }
 
@@ -443,13 +423,14 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
       entry.artifact_bytes += artifact.size_bytes;
     }
 
-    std::vector<EvaluationRecord> owned;
-    for (const EvaluationRecord& record : evidence) {
-      if (record.candidate == candidate.id) {
-        owned.push_back(record);
-      }
+    std::vector<const EvaluationRecord*> settled;
+    settled.reserve(task->requirements.size());
+    for (const EvaluationRequirement& requirement : task->requirements) {
+      settled.push_back(requirement_record_locked(candidate, requirement.evaluator_key));
     }
-    const std::size_t complete = impl_->complete_requirement_count_locked(candidate);
+    const EvaluationRecord* const performance =
+        requirement_record_locked(candidate, "performance");
+    const std::size_t complete = complete_requirement_count_locked(candidate);
 
     double total = 0.0;
     for (const RankingFactor& factor : policy->selection.factors) {
@@ -458,7 +439,8 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
       value.kind = factor.kind;
       value.direction = factor.direction;
       value.weight = factor.weight;
-      const FactorSample sample = sample_factor(factor.kind, candidate, owned, *task, complete);
+      const FactorSample sample = sample_factor(
+          factor.kind, candidate, settled, performance, *task, complete);
       value.available = sample.available;
       value.raw_value = sample.raw;
       if (factor.kind == RankingFactorKind::CandidateIdTieBreak) {
@@ -467,11 +449,11 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
         const double signed_value = factor.direction == RankingDirection::HigherIsBetter
                                         ? sample.raw
                                         : -sample.raw;
-        value.contribution = factor.weight * signed_value;
+        value.contribution = finite(factor.weight * signed_value);
       } else {
         value.contribution = 0.0;
       }
-      total += value.contribution;
+      total = finite(total + value.contribution);
       entry.factors.push_back(std::move(value));
     }
     entry.total_score = total;
@@ -504,10 +486,40 @@ Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
                        " excluded candidate(s); winner " + decision.selected.to_string() +
                        " with total score " + canonical_double(ranking.front().total_score);
 
+  return decision;
+}
+
+Result<SelectionDecision> FoundryCore::prepare_selection(PopulationId id) {
+  std::unique_lock lock(impl_->mutex);
+
+  PopulationRecord* population = impl_->population_locked(id);
+  if (population == nullptr) {
+    return Status(ErrorCode::UnknownIdentity, "population " + id.to_string() + " does not exist");
+  }
+  if (population->state == PopulationState::RevalidationRequired) {
+    return Status(ErrorCode::RevalidationRequired,
+                  "population " + id.to_string() +
+                      " requires revalidation before it may select");
+  }
+  if (population->state != PopulationState::Running &&
+      population->state != PopulationState::Evaluating &&
+      population->state != PopulationState::Selecting &&
+      population->state != PopulationState::Advancing) {
+    return Status(ErrorCode::IllegalStateTransition,
+                  "population " + id.to_string() + " is " +
+                      std::string(population_state_name(population->state)) +
+                      " and cannot select");
+  }
+
+  SelectionDecision decision;
+  AF_TRY_ASSIGN(decision, impl_->derive_selection_locked(*population));
   impl_->store_prepared_selection_locked(decision);
   impl_->statistics_.selections_prepared += 1;
-  AF_TRY(impl_->set_population_state_locked(*population, PopulationState::Selecting,
-                                            "selection prepared"));
+  AF_TRY(impl_->set_population_state_locked(
+      *population, PopulationState::Selecting,
+      decision.state == SelectionDecisionState::Impossible
+          ? "selection prepared with no eligible candidate"
+          : "selection prepared"));
   return decision;
 }
 
@@ -554,6 +566,16 @@ Result<SelectionDecision> FoundryCore::commit_selection(const SelectionDecision&
                   "population " + population->id.to_string() + " is " +
                       std::string(population_state_name(population->state)) +
                       " and cannot commit a selection");
+  }
+  // The digest proves that the state is the one the decision was derived from,
+  // not that the winner and the ranking follow from it.
+  SelectionDecision derived;
+  AF_TRY_ASSIGN(derived, impl_->derive_selection_locked(*population));
+  if (prepared.selected != derived.selected ||
+      prepared.selected_generation != derived.selected_generation ||
+      prepared.ranking != derived.ranking || prepared.excluded != derived.excluded) {
+    return Status(ErrorCode::StaleSelection,
+                  "the presented decision is not the one current state leads to");
   }
   if (prepared.selected.valid()) {
     const CandidateRecord* winner = impl_->candidate_locked(prepared.selected);
@@ -657,56 +679,25 @@ Result<SelectionDecision> FoundryCore::commit_selection(const SelectionDecision&
 // Retention
 // ---------------------------------------------------------------------------
 
-Result<RetentionDecision> FoundryCore::prepare_retention(PopulationId id) {
-  std::unique_lock lock(impl_->mutex);
-
-  PopulationRecord* population = impl_->population_locked(id);
-  if (population == nullptr) {
-    return Status(ErrorCode::UnknownIdentity, "population " + id.to_string() + " does not exist");
-  }
-  const auto selection_entry = impl_->selections_.find(id);
-  if (!population->committed_selection.valid() || selection_entry == impl_->selections_.end() ||
-      selection_entry->second.state != SelectionDecisionState::Committed) {
-    return Status(ErrorCode::SelectionImpossible,
-                  "retention requires a committed selection decision for population " +
-                      id.to_string());
-  }
-  // A retention decision that is already committed for the selection generation
-  // this population currently holds is authoritative. Re-preparing it must
-  // return the committed decision rather than overwrite it with a fresh,
-  // uncommitted one that would read as "retention is still undecided".
-  {
-    const auto stored = impl_->retentions_.find(id);
-    if (stored != impl_->retentions_.end() && stored->second.committed &&
-        population->retention_committed &&
-        stored->second.selection_generation == population->committed_selection) {
-      return stored->second;
-    }
-  }
-
-  // A population that has left the live lifecycle, or that has not been
-  // revalidated since the coordinator restarted, makes no new decision.
-  AF_TRY(impl_->require_live_population_authority_locked(*population,
-                                                         "prepare a retention decision"));
-  if (population->state == PopulationState::RevalidationRequired) {
-    return Status(ErrorCode::RevalidationRequired,
-                  "population " + id.to_string() +
-                      " requires revalidation before it may decide retention");
-  }
-
-  const FoundryPolicy* policy = impl_->policy_locked(population->policy);
+Result<RetentionDecision> FoundryCore::Impl::derive_retention_locked(
+    const PopulationRecord& source, const SelectionDecision& selection) const {
+  const PopulationRecord* const population = &source;
+  const FoundryPolicy* policy = policy_locked(population->policy);
   if (policy == nullptr) {
     return Status(ErrorCode::UnknownIdentity, "population policy is missing");
   }
-  const SelectionDecision& selection = selection_entry->second;
-
+  const BudgetLedger* ledger = ledger_locked(population->id);
+  const std::size_t max_retained =
+      ledger == nullptr ? policy->retention.max_retained
+                        : std::min(policy->retention.max_retained,
+                                   ledger->limits().max_retained_candidates);
   RetentionDecision decision;
   decision.selection_generation = selection.generation;
   decision.population = population->id;
   decision.population_generation = population->generation;
   decision.policy = policy->id;
   decision.policy_generation = policy->generation;
-  decision.coordinator_epoch = impl_->epoch_;
+  decision.coordinator_epoch = epoch_;
 
   std::vector<CandidateId> retained;
   std::vector<std::pair<LineageId, std::uint32_t>> lineage_counts;
@@ -723,11 +714,11 @@ Result<RetentionDecision> FoundryCore::prepare_retention(PopulationId id) {
 
   auto try_retain = [&](const RankingEntry& entry, RetentionOutcome reason,
                         std::string detail) -> bool {
-    const CandidateRecord* candidate = impl_->candidate_locked(entry.candidate);
+    const CandidateRecord* candidate = candidate_locked(entry.candidate);
     if (candidate == nullptr) {
       return false;
     }
-    if (retained.size() >= policy->retention.max_retained) {
+    if (retained.size() >= max_retained) {
       RetentionDecisionEntry rejected;
       rejected.candidate = entry.candidate;
       rejected.candidate_generation = entry.candidate_generation;
@@ -819,7 +810,7 @@ Result<RetentionDecision> FoundryCore::prepare_retention(PopulationId id) {
     if (described) {
       continue;
     }
-    const CandidateRecord* candidate = impl_->candidate_locked(candidate_id);
+    const CandidateRecord* candidate = candidate_locked(candidate_id);
     RetentionDecisionEntry entry;
     entry.candidate = candidate_id;
     entry.candidate_generation =
@@ -843,6 +834,48 @@ Result<RetentionDecision> FoundryCore::prepare_retention(PopulationId id) {
   decision.canonical_state_digest = compute_retention_state_digest(*population, *policy, selection);
   decision.committed = false;
 
+  return decision;
+}
+
+Result<RetentionDecision> FoundryCore::prepare_retention(PopulationId id) {
+  std::unique_lock lock(impl_->mutex);
+
+  PopulationRecord* population = impl_->population_locked(id);
+  if (population == nullptr) {
+    return Status(ErrorCode::UnknownIdentity, "population " + id.to_string() + " does not exist");
+  }
+  const auto selection_entry = impl_->selections_.find(id);
+  if (!population->committed_selection.valid() || selection_entry == impl_->selections_.end() ||
+      selection_entry->second.state != SelectionDecisionState::Committed) {
+    return Status(ErrorCode::SelectionImpossible,
+                  "retention requires a committed selection decision for population " +
+                      id.to_string());
+  }
+  // A retention decision that is already committed for the selection generation
+  // this population currently holds is authoritative. Re-preparing it must
+  // return the committed decision rather than overwrite it with a fresh,
+  // uncommitted one that would read as "retention is still undecided".
+  {
+    const auto stored = impl_->retentions_.find(id);
+    if (stored != impl_->retentions_.end() && stored->second.committed &&
+        population->retention_committed &&
+        stored->second.selection_generation == population->committed_selection) {
+      return stored->second;
+    }
+  }
+
+  // A population that has left the live lifecycle, or that has not been
+  // revalidated since the coordinator restarted, makes no new decision.
+  AF_TRY(impl_->require_live_population_authority_locked(*population,
+                                                         "prepare a retention decision"));
+  if (population->state == PopulationState::RevalidationRequired) {
+    return Status(ErrorCode::RevalidationRequired,
+                  "population " + id.to_string() +
+                      " requires revalidation before it may decide retention");
+  }
+
+  RetentionDecision decision;
+  AF_TRY_ASSIGN(decision, impl_->derive_retention_locked(*population, selection_entry->second));
   impl_->retentions_[population->id] = decision;
   return decision;
 }
@@ -880,7 +913,21 @@ Result<RetentionDecision> FoundryCore::commit_retention(const RetentionDecision&
   const std::string current_digest =
       compute_retention_state_digest(*population, *policy, selection_entry->second);
   AF_TRY(check_canonical_digest(prepared.canonical_state_digest, current_digest));
-
+  const auto stored = impl_->retentions_.find(population->id);
+  if (population->retention_committed && stored != impl_->retentions_.end() &&
+      stored->second.committed &&
+      stored->second.selection_generation == population->committed_selection) {
+    // Already decided for this selection. A replay changes nothing.
+    return stored->second;
+  }
+  AF_TRY(check_coordinator_epoch(prepared.coordinator_epoch, impl_->epoch_));
+  RetentionDecision derived;
+  AF_TRY_ASSIGN(derived, impl_->derive_retention_locked(*population, selection_entry->second));
+  if (prepared.retained != derived.retained || prepared.retired != derived.retired ||
+      prepared.entries != derived.entries) {
+    return Status(ErrorCode::StaleSelection,
+                  "the presented decision is not the one current state leads to");
+  }
   RetentionDecision committed = prepared;
   committed.committed = true;
 
@@ -896,6 +943,7 @@ Result<RetentionDecision> FoundryCore::commit_retention(const RetentionDecision&
     if (candidate == nullptr) {
       continue;
     }
+    candidate->retained = false;
     if (candidate->id == selection_entry->second.selected) {
       continue;
     }
@@ -909,6 +957,8 @@ Result<RetentionDecision> FoundryCore::commit_retention(const RetentionDecision&
     }
     AF_TRY(impl_->set_candidate_state_locked(*candidate, CandidateState::Retired,
                                              "retention policy released this candidate"));
+    AF_TRY(impl_->lineage_.retire(candidate->id, "retention policy released this candidate",
+                                  impl_->epoch_));
   }
 
   population->retention_committed = true;
@@ -1061,8 +1111,11 @@ Status FoundryCore::record_promotion_receipt(PromotionRequestId id, PromotionRec
     return Status(ErrorCode::InvalidArgument,
                   "a promotion receipt must describe an attempted handoff");
   }
+  // A sink names the request by the digest of its canonical encoding, or by the
+  // candidate state the request carries.
   if (!receipt.request_digest.empty() &&
-      receipt.request_digest != found->second.canonical_state_digest) {
+      receipt.request_digest != found->second.canonical_state_digest &&
+      receipt.request_digest != sha256_hex(encode_promotion_request_canonical(found->second))) {
     return Status(ErrorCode::StaleAuthority,
                   "promotion receipt digest does not match the request it answers");
   }
@@ -1115,6 +1168,13 @@ Result<PopulationId> FoundryCore::advance_population(PopulationId id, std::strin
     return Status(ErrorCode::UnknownIdentity, "selected candidate is missing from state");
   }
 
+  // Every candidate of the successor descends from the winner. Refused here,
+  // before the successor exists.
+  if (winner->depth >= kMaxLineageDepth) {
+    return Status(ErrorCode::GenerationRegression,
+                  "the winner's lineage reached the depth bound " +
+                      std::to_string(kMaxLineageDepth));
+  }
   PopulationSpec spec;
   spec.name = std::move(next_name);
   spec.task = population->task;

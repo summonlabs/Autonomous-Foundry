@@ -32,14 +32,16 @@ unsigned byte_shift(std::size_t index) {
 
 void write_u16_le(std::string& buffer, std::size_t offset, std::uint16_t value) {
   for (std::size_t index = 0; index < 2; ++index) {
-    const auto byte = static_cast<unsigned char>((value >> byte_shift(index)) & 0xFFu);
+    const auto byte = static_cast<unsigned char>(
+        (static_cast<unsigned>(value) >> byte_shift(index)) & 0xFFu);
     buffer[offset + index] = static_cast<char>(byte);
   }
 }
 
 void write_u32_le(std::string& buffer, std::size_t offset, std::uint32_t value) {
   for (std::size_t index = 0; index < 4; ++index) {
-    const auto byte = static_cast<unsigned char>((value >> byte_shift(index)) & 0xFFu);
+    const auto byte = static_cast<unsigned char>(
+        (static_cast<unsigned>(value) >> byte_shift(index)) & 0xFFu);
     buffer[offset + index] = static_cast<char>(byte);
   }
 }

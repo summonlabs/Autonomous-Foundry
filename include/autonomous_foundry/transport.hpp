@@ -40,6 +40,9 @@ class AUTONOMOUS_FOUNDRY_API SocketSubsystem {
 
   [[nodiscard]] static Status ensure_initialized();
   [[nodiscard]] static bool initialized() noexcept;
+
+ private:
+  bool counted_{false};
 };
 
 /// Owned platform socket handle. Movable, not copyable.
@@ -92,13 +95,17 @@ class AUTONOMOUS_FOUNDRY_API TcpListener {
 
   /// Block until a connection arrives or the listener is closed.
   [[nodiscard]] Result<SocketHandle> accept();
-
+  /// Safe to call while another thread is in accept(): that call returns
+  /// first, and only then does the socket go away.
   void close();
-  [[nodiscard]] bool valid() const noexcept { return socket_.valid(); }
+  /// False once close() was called. An accept() that fails while this is still
+  /// true concerns one connection, not the listener.
+  [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
 
  private:
-  SocketHandle socket_;
+  struct Shared;
+  std::shared_ptr<Shared> shared_;
   std::uint16_t port_{0};
 };
 
@@ -118,12 +125,23 @@ class AUTONOMOUS_FOUNDRY_API Connection : public std::enable_shared_from_this<Co
   Connection& operator=(const Connection&) = delete;
 
   Status start();
+  /// Fails with FrameTooLarge for a payload no peer would accept.
   Status send(MessageType type, std::string payload);
   Status send_frame(FrameHeader header, std::string payload);
 
   /// Request closure. Safe to call from the reader thread, the writer thread
   /// or any other thread; it never joins. The destructor joins both threads.
   void request_close(const Status& reason);
+
+  /// Close once everything queued so far was handed to the peer. Nothing more
+  /// is accepted or delivered. A peer that takes no more data is not waited
+  /// for. Never joins.
+  void finish(const Status& reason);
+
+  /// Wait until both threads have left their loops, so no callback runs any
+  /// more. Returns at once on a thread of this connection. The connection has
+  /// to be closing already.
+  void join();
 
   [[nodiscard]] bool closed() const noexcept { return closed_.load(std::memory_order_acquire); }
   [[nodiscard]] const std::string& peer() const noexcept { return peer_; }
@@ -136,7 +154,13 @@ class AUTONOMOUS_FOUNDRY_API Connection : public std::enable_shared_from_this<Co
   void reader_loop();
   void writer_loop();
   void shutdown_socket();
+  void thread_finished();
+  [[nodiscard]] bool finishing() const noexcept {
+    return finishing_.load(std::memory_order_acquire);
+  }
 
+  /// Closed by the destructor only, after both threads are gone. Until then
+  /// its number cannot be given to another socket.
   SocketHandle socket_;
   std::string peer_;
   ConnectionCallbacks callbacks_;
@@ -152,8 +176,13 @@ class AUTONOMOUS_FOUNDRY_API Connection : public std::enable_shared_from_this<Co
   std::atomic<bool> closed_{false};
   std::atomic<bool> started_{false};
   std::atomic<std::uint64_t> sequence_{1};
+  std::atomic<bool> finishing_{false};
   std::mutex close_mutex_;
   Status close_reason_;
+  Status finish_reason_;
+  std::mutex threads_mutex_;
+  std::condition_variable threads_done_;
+  int threads_{0};
 };
 
 /// Connect to a coordinator endpoint.

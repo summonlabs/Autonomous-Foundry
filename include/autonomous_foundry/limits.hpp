@@ -61,4 +61,7 @@ inline constexpr std::uint32_t kMaxCandidatesPerPopulation = 100000u;
 /// Maximum number of concurrent worker connections.
 inline constexpr std::size_t kMaxConnections = 256;
 
+/// Closure blockers a population record keeps.
+inline constexpr std::size_t kMaxClosureBlockers = 64;
+
 }  // namespace autonomous_foundry

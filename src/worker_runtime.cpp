@@ -102,6 +102,8 @@ struct ReferenceWorkerRuntime::Impl
   PublishAckMessage publish_ack;
   bool live{false};
   bool stop{false};
+  /// The coordinator asked for the end, so a closed connection is no failure.
+  bool dismissed{false};
   Status terminal;
   std::string close_detail{"connection closed"};
 
@@ -114,7 +116,6 @@ struct ReferenceWorkerRuntime::Impl
     // message loop could observe would never be observed at all and the worker
     // would wait for its own handshake forever.
     if (frame.header.type == MessageType::HelloAck) {
-      HelloAckMessage decoded;
       const Result<HelloAckMessage> parsed = decode_hello_ack(frame.payload);
       if (parsed.ok()) {
         const std::lock_guard<std::mutex> guard(mutex);
@@ -124,8 +125,22 @@ struct ReferenceWorkerRuntime::Impl
         return;
       }
     }
+    if (frame.header.type == MessageType::PublishAck) {
+      // The message loop is inside serve_assignment() while it waits for this
+      // answer, so nobody would take it from the queue.
+      const Result<PublishAckMessage> parsed = decode_publish_ack(frame.payload);
+      if (parsed.ok()) {
+        remember_publish_ack(parsed.value());
+      } else {
+        ErrorResponseMessage unreadable;
+        unreadable.code = parsed.status().code();
+        unreadable.detail = "unreadable acknowledgement: " + parsed.status().message();
+        unreadable.in_reply_to = MessageType::CandidatePublish;
+        record_rejection(unreadable);
+      }
+      return;
+    }
     if (frame.header.type == MessageType::ErrorResponse) {
-      ErrorResponseMessage decoded;
       const Result<ErrorResponseMessage> parsed = decode_error_response(frame.payload);
       if (parsed.ok()) {
         record_rejection(parsed.value());
@@ -364,8 +379,8 @@ struct ReferenceWorkerRuntime::Impl
   }
 
   /// Serve exactly one assignment. Every failure path reports AttemptFailed
-  /// rather than failing silently, and the attempt workspace is removed on
-  /// every path once it exists.
+  /// rather than failing silently, and the worker keeps serving: only a lost
+  /// connection ends it.
   Status serve_assignment(const AssignAttemptMessage& message) {
     // The assignment frame carries the session; the operation authority is the
     // session plus the exact package coordinates the coordinator authorized.
@@ -380,96 +395,88 @@ struct ReferenceWorkerRuntime::Impl
     authority.attempt = message.package.attempt;
     authority.attempt_generation = message.package.attempt_generation;
     authority.assignment = message.package.assignment;
-
     AF_TRY(send_accepted(authority));
-
-    ++attempt_counter;
-    const std::string leaf = "attempt-" + std::to_string(attempt_counter);
-    std::filesystem::path base;
-    AF_TRY_ASSIGN(base, make_unique_directory(config.workspace_root, "worker-attempt"));
-    WorkspaceRoot workspace;
-    AF_TRY_ASSIGN(workspace, WorkspaceRoot::create(base, leaf));
-
-    // From here on the workspace exists, so every path removes it.
-    const auto finish = [&workspace](const Status& status) -> Status {
-      const Status removed = workspace.remove_all();
-      if (!status.ok()) {
-        return status;
-      }
-      return removed;
-    };
-
-    Status outcome;
-    do {
-      for (const auto& input : message.package.input_files) {
-        outcome = workspace.write_file(input.first, input.second);
-        if (!outcome.ok()) {
-          outcome = outcome.with_context("writing task input file");
-          break;
-        }
-      }
-      if (!outcome.ok()) {
-        break;
-      }
-
-      const std::string source = generate_reference_solution(config.strategy);
-      outcome = workspace.write_file(std::string(kReferenceTaskSourceArtifact), source);
-      if (!outcome.ok()) {
-        outcome = outcome.with_context("writing the candidate translation unit");
-        break;
-      }
-
-      CandidatePublishMessage publish;
-      publish.authority = authority;
-      ArtifactRef artifact;
-      artifact.name = std::string(kReferenceTaskSourceArtifact);
-      artifact.size_bytes = static_cast<std::uint64_t>(source.size());
-      artifact.content_digest = sha256_hex(source);
-      publish.artifacts.push_back(std::move(artifact));
-      publish.declared_strategy = std::string(reference_strategy_name(config.strategy));
-      // The claim is recorded, never authoritative. Two reference strategies
-      // exist precisely so that a proof can show a self reported pass failing a
-      // real gate.
-      publish.self_reported_success =
-          config.self_report_success_unconditionally ||
-          (config.strategy != ReferenceStrategy::OffByOne &&
-           config.strategy != ReferenceStrategy::SelfReportedPass);
-      publish.self_report_detail =
-          "reference worker claim for strategy '" + publish.declared_strategy + "'";
-
-      const bool claimed = publish.self_reported_success;
-      const std::string claim_text = publish.self_report_detail;
-      outcome = send_candidate(publish);
-      if (!outcome.ok()) {
-        outcome = outcome.with_context("publishing the candidate");
-        break;
-      }
-      // The self report is a separate message on the same authority, so the
-      // coordinator records the claim as its own durable evidence record even
-      // when the publication itself is later rejected.
-      (void)send_self_report(authority, claimed, claim_text);
-
-      const Result<PublishAckMessage> ack = wait_for_publish_ack();
-      if (!ack.ok()) {
-        outcome = ack.status();
-        break;
-      }
-      if (!ack.value().accepted) {
-        const std::string detail = ack.value().detail.empty()
-                                       ? std::string("the coordinator rejected the publication")
-                                       : ack.value().detail;
-        outcome = send_failed(authority, detail);
-        if (!outcome.ok()) {
-          outcome = outcome.with_context("reporting the rejected publication");
-        }
-        break;
-      }
+    const Status produced = produce(message.package, authority);
+    if (produced.ok()) {
       ++assignments_served;
-    } while (false);
-
-    return finish(outcome);
+      return Status();
+    }
+    {
+      const std::lock_guard<std::mutex> guard(mutex);
+      if (stop) {
+        return dismissed ? Status() : produced;
+      }
+    }
+    return send_failed(authority, produced.message()).with_context("reporting a failed attempt");
   }
 
+  /// Produce, publish and wait for the answer. The attempt workspace is removed
+  /// on every path once it exists.
+  Status produce(const AttemptPackage& package, const WorkerOperationAuthority& authority) {
+    ++attempt_counter;
+    std::filesystem::path base;
+    AF_TRY_ASSIGN(base, make_unique_directory(config.workspace_root, "worker-attempt"));
+    struct Cleanup {
+      const std::filesystem::path& path;
+      ~Cleanup() {
+        const Status removed = remove_tree_bounded(path);
+        if (!removed.ok()) {
+          std::fprintf(stderr, "af_worker: %s\n", removed.to_string().c_str());
+        }
+      }
+    } cleanup{base};
+    WorkspaceRoot workspace;
+    AF_TRY_ASSIGN(workspace,
+                  WorkspaceRoot::create(base, "attempt-" + std::to_string(attempt_counter)));
+    for (const auto& input : package.input_files) {
+      AF_TRY(workspace.write_file(input.first, input.second)
+                 .with_context("writing task input file"));
+    }
+    const std::string source = generate_reference_solution(config.strategy);
+    AF_TRY(workspace.write_file(std::string(kReferenceTaskSourceArtifact), source)
+               .with_context("writing the candidate translation unit"));
+    CandidatePublishMessage publish;
+    publish.authority = authority;
+    ArtifactRef artifact;
+    artifact.name = std::string(kReferenceTaskSourceArtifact);
+    artifact.size_bytes = static_cast<std::uint64_t>(source.size());
+    artifact.content_digest = sha256_hex(source);
+    publish.artifacts.push_back(std::move(artifact));
+    publish.declared_strategy = std::string(reference_strategy_name(config.strategy));
+    // The claim is recorded, never authoritative. Two reference strategies
+    // exist precisely so that a proof can show a self reported pass failing a
+    // real gate.
+    publish.self_reported_success =
+        config.self_report_success_unconditionally ||
+        (config.strategy != ReferenceStrategy::OffByOne &&
+         config.strategy != ReferenceStrategy::SelfReportedPass);
+    publish.self_report_detail =
+        "reference worker claim for strategy '" + publish.declared_strategy + "'";
+    {
+      // Only an answer to this publication counts.
+      const std::lock_guard<std::mutex> guard(mutex);
+      Status earlier;
+      (void)take_rejection_locked(MessageType::CandidatePublish, &earlier);
+      have_publish_ack = false;
+    }
+    AF_TRY(send_candidate(publish).with_context("publishing the candidate"));
+    // The self report is a separate message on the same authority. The claim
+    // that came with the publication is recorded already, so this one matters
+    // only when that record is missing.
+    (void)send_self_report(authority, publish.self_reported_success, publish.self_report_detail);
+    PublishAckMessage ack;
+    AF_TRY_ASSIGN(ack, wait_for_publish_ack());
+    if (ack.candidate != authority.candidate) {
+      return Status(ErrorCode::ProtocolViolation,
+                    "the coordinator acknowledged another candidate");
+    }
+    if (!ack.accepted) {
+      return Status(ErrorCode::IllegalStateTransition,
+                    ack.detail.empty() ? std::string("the coordinator rejected the publication")
+                                       : ack.detail);
+    }
+    return Status();
+  }
   // -- dispatch -------------------------------------------------------------
 
   Status handle(Frame frame) {
@@ -503,12 +510,6 @@ struct ReferenceWorkerRuntime::Impl
         AF_TRY_ASSIGN(decoded, decode_assign_attempt(frame.payload));
         return serve_assignment(decoded);
       }
-      case MessageType::PublishAck: {
-        PublishAckMessage decoded;
-        AF_TRY_ASSIGN(decoded, decode_publish_ack(frame.payload));
-        remember_publish_ack(std::move(decoded));
-        return Status();
-      }
       case MessageType::HeartbeatAck:
         return Status();
       case MessageType::ShutdownAck:
@@ -516,6 +517,7 @@ struct ReferenceWorkerRuntime::Impl
         {
           const std::lock_guard<std::mutex> guard(mutex);
           stop = true;
+          dismissed = true;
         }
         wake.notify_all();
         return Status();
@@ -550,7 +552,7 @@ struct ReferenceWorkerRuntime::Impl
       }
     }
     const std::lock_guard<std::mutex> guard(mutex);
-    if (terminal.ok()) {
+    if (terminal.ok() || dismissed) {
       return Status();
     }
     return terminal;
@@ -559,6 +561,7 @@ struct ReferenceWorkerRuntime::Impl
   void close() {
     if (connection) {
       connection->request_close(Status(ErrorCode::ConnectionClosed, "worker is shutting down"));
+      connection->join();
     }
   }
 };

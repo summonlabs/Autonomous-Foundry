@@ -218,6 +218,15 @@ if(AUTONOMOUS_FOUNDRY_BUILD_TESTS)
   target_link_libraries(af_distributed_tests PRIVATE autonomous_foundry autonomous_foundry_warnings)
   target_include_directories(af_distributed_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
+  # What the runtime promises to its callers and peers, one case per promise.
+  add_executable(af_contract_tests
+    tests/test_main.cpp
+    tests/test_contract.cpp
+    tests/test_contract_server.cpp
+    tests/test_support.cpp)
+  target_link_libraries(af_contract_tests PRIVATE autonomous_foundry autonomous_foundry_warnings)
+  target_include_directories(af_contract_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
   # Environment for compiler-backed evaluation. The toolchain is discovered at
   # configure time inside the developer environment and handed to the test
   # processes explicitly; no absolute path is ever written into the repository.
@@ -249,6 +258,10 @@ if(AUTONOMOUS_FOUNDRY_BUILD_TESTS)
       "AF_CLI_EXE=$<TARGET_FILE:af_cli>")
     add_test(NAME af_distributed_tests COMMAND af_distributed_tests)
     set_tests_properties(af_distributed_tests PROPERTIES
+      ENVIRONMENT "${AF_DISTRIBUTED_ENV}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    add_test(NAME af_contract_tests COMMAND af_contract_tests)
+    set_tests_properties(af_contract_tests PROPERTIES
       ENVIRONMENT "${AF_DISTRIBUTED_ENV}"
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   endif()

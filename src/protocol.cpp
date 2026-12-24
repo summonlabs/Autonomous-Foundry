@@ -46,12 +46,11 @@ namespace {
 // Wire bounds
 // ---------------------------------------------------------------------------
 
-/// Ceiling for vectors that carry no tighter domain limit. 4096 is sixteen
-/// times kMaxArtifactNameLength: far above every payload the runtime itself
-/// produces, far below any count that could be turned into a large allocation
-/// by a hostile frame.
-constexpr std::uint32_t kMaxProtocolElements =
-    static_cast<std::uint32_t>(kMaxArtifactNameLength) * 16u;
+/// Upper bound for the element count of a vector field. A decision, a population
+/// and a lineage name every candidate of a population, so the bound is the one of
+/// a population. What a peer can make this process reserve is limited by the
+/// bytes that actually arrived, see read_count().
+constexpr std::uint32_t kMaxProtocolElements = kMaxCandidatesPerPopulation;
 
 /// Artifact lists are bounded by the domain limit for one candidate.
 constexpr std::uint32_t kMaxProtocolArtifacts =

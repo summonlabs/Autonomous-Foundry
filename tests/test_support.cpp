@@ -2,12 +2,26 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/types.h>
+#endif
 
 #include "autonomous_foundry/error.hpp"
 
@@ -129,6 +143,29 @@ std::vector<CaseEntry>& registry() {
 // ---------------------------------------------------------------------------
 // TempDirectory
 // ---------------------------------------------------------------------------
+
+bool freeze_process(std::uint32_t process_id) {
+#if defined(_WIN32)
+  using Suspend = LONG(NTAPI*)(HANDLE);
+  const HMODULE library = ::GetModuleHandleW(L"ntdll.dll");
+  if (library == nullptr) {
+    return false;
+  }
+  const FARPROC found = ::GetProcAddress(library, "NtSuspendProcess");
+  Suspend suspend = nullptr;
+  static_assert(sizeof(suspend) == sizeof(found), "function pointers have one size");
+  std::memcpy(&suspend, &found, sizeof(suspend));
+  const HANDLE process = ::OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, process_id);
+  if (suspend == nullptr || process == nullptr) {
+    return false;
+  }
+  const bool frozen = suspend(process) >= 0;
+  ::CloseHandle(process);
+  return frozen;
+#else
+  return ::kill(static_cast<pid_t>(process_id), SIGSTOP) == 0;
+#endif
+}
 
 TempDirectory::TempDirectory(std::string_view prefix) {
   const autonomous_foundry::Result<std::filesystem::path> created =

@@ -9,21 +9,24 @@
 
 #include "autonomous_foundry/artifact.hpp"
 #include "autonomous_foundry/authority.hpp"
-#include "autonomous_foundry/hash.hpp"
-#include "autonomous_foundry/workspace.hpp"
+#include "autonomous_foundry/limits.hpp"
 
 namespace autonomous_foundry {
 namespace {
 
-/// Build the isolated workspace root for one attempt. The path is derived only
-/// from coordinator-minted decimal counters, so no worker-supplied text can
-/// influence it.
-std::filesystem::path attempt_workspace(const FoundryConfig& config, PopulationId population,
-                                        AttemptId attempt) {
-  std::filesystem::path root = config.workspace_root;
-  root /= "population-" + std::to_string(population.counter());
-  root /= "attempt-" + std::to_string(attempt.counter());
-  return root;
+[[nodiscard]] BudgetLimits common_limits(const BudgetLimits& a, const BudgetLimits& b) {
+  BudgetLimits limits;
+  limits.max_candidate_attempts = std::min(a.max_candidate_attempts, b.max_candidate_attempts);
+  limits.max_worker_assignments = std::min(a.max_worker_assignments, b.max_worker_assignments);
+  limits.max_evaluation_attempts = std::min(a.max_evaluation_attempts, b.max_evaluation_attempts);
+  limits.max_retained_candidates = std::min(a.max_retained_candidates, b.max_retained_candidates);
+  limits.max_retries = std::min(a.max_retries, b.max_retries);
+  limits.max_candidates = std::min(a.max_candidates, b.max_candidates);
+  limits.max_workers = std::min(a.max_workers, b.max_workers);
+  limits.max_active_attempts = std::min(a.max_active_attempts, b.max_active_attempts);
+  limits.max_evaluation_concurrency =
+      std::min(a.max_evaluation_concurrency, b.max_evaluation_concurrency);
+  return limits;
 }
 
 }  // namespace
@@ -64,6 +67,14 @@ Result<PopulationId> FoundryCore::Impl::create_population_locked(const Populatio
                       std::to_string(policy->budgets.max_candidates));
   }
 
+  // The population spends what both its policy and its task allow.
+  const BudgetLimits limits = common_limits(policy->budgets, task->budgets);
+  if (spec.candidate_budget > limits.max_candidates || spec.worker_budget > limits.max_workers) {
+    return Status(ErrorCode::BudgetExhausted,
+                  "the task allows at most " + std::to_string(task->budgets.max_candidates) +
+                      " candidate(s) and " + std::to_string(task->budgets.max_workers) +
+                      " worker(s)");
+  }
   if (spec.population_index > 1) {
     const PopulationRecord* predecessor = population_locked(spec.predecessor);
     if (predecessor == nullptr) {
@@ -131,7 +142,7 @@ Result<PopulationId> FoundryCore::Impl::create_population_locked(const Populatio
   record.state_epoch = epoch_;
 
   populations_.emplace(id, record);
-  ledgers_.emplace(id, BudgetLedger(policy->budgets));
+  ledgers_.emplace(id, BudgetLedger(limits));
   statistics_.populations_created += 1;
   touch();
   return id;
@@ -164,6 +175,8 @@ Status FoundryCore::Impl::close_population_locked(PopulationId id) {
   }
   if (!population->retention_committed) {
     blockers.push_back("no committed retention decision");
+  } else if (population->retention_selection_generation != population->committed_selection) {
+    blockers.push_back("the committed retention decision belongs to an earlier selection");
   }
   if (population->require_promotion_request && !population->committed_promotion_request.valid()) {
     blockers.push_back("promotion eligibility is unresolved");
@@ -193,7 +206,16 @@ Status FoundryCore::Impl::close_population_locked(PopulationId id) {
   }
 
   if (!blockers.empty()) {
-    population->closure_blockers = blockers;
+    // The record keeps as many reasons as a snapshot can hold.
+    if (blockers.size() > kMaxClosureBlockers) {
+      const std::size_t hidden = blockers.size() - (kMaxClosureBlockers - 1);
+      blockers.resize(kMaxClosureBlockers - 1);
+      blockers.push_back("and " + std::to_string(hidden) + " more");
+    }
+    if (population->closure_blockers != blockers) {
+      population->closure_blockers = blockers;
+      touch();
+    }
     std::string message = "population " + id.to_string() + " cannot close:";
     for (const std::string& blocker : blockers) {
       message.append(" [").append(blocker).append("]");
@@ -432,12 +454,8 @@ Status FoundryCore::cancel_population(PopulationId id, PopulationGeneration gene
       AF_TRY(impl_->set_candidate_state_locked(*candidate, CandidateState::ProductionCancelled,
                                                "population cancelled: " + reason));
     }
-    WorkerRecord* worker = impl_->worker_locked(attempt.worker);
-    if (worker != nullptr && worker->active_attempt == attempt.id) {
-      worker->active_attempt = AttemptId();
-      worker->active_assignment = AssignmentId();
-      worker->state = WorkerState::Ready;
-      worker->state_epoch = impl_->epoch_;
+    if (WorkerRecord* worker = impl_->worker_locked(attempt.worker); worker != nullptr) {
+      impl_->free_worker_locked(*worker, attempt.id);
     }
   }
 
@@ -459,6 +477,14 @@ Status FoundryCore::request_population_revalidation(PopulationId id, std::string
   }
   AF_TRY(impl_->set_population_state_locked(*population, PopulationState::RevalidationRequired,
                                             reason));
+  // The generation advances below, so nothing an assignment in flight could
+  // still report would be accepted. It ends here instead of staying open.
+  for (auto& entry : impl_->attempts_) {
+    if (entry.second.population == id) {
+      AF_TRY(impl_->end_lost_attempt_locked(
+          entry.second, "population revalidation requested: " + reason));
+    }
+  }
   for (const CandidateId candidate_id : population->candidates) {
     CandidateRecord* candidate = impl_->candidate_locked(candidate_id);
     if (candidate == nullptr) {

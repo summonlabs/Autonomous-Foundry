@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -17,6 +18,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -254,6 +256,29 @@ enum class reparse_state { no, yes, indeterminate };
   return Status();
 }
 
+/// Hand the content of a file to the device. Without this a rename can become
+/// durable before the bytes it publishes.
+[[nodiscard]] bool flush_to_device(const std::filesystem::path& path) noexcept {
+#if defined(_WIN32)
+  const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const bool flushed = ::FlushFileBuffers(file) != 0;
+  ::CloseHandle(file);
+  return flushed;
+#else
+  const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (file < 0) {
+    return false;
+  }
+  const bool flushed = ::fsync(file) == 0;
+  ::close(file);
+  return flushed;
+#endif
+}
+
 // Replacement step shared by the Windows and POSIX publication paths. The
 // caller removes the staging file afterwards on every branch.
 [[nodiscard]] Status replace_with_staging(const std::filesystem::path& target,
@@ -328,6 +353,12 @@ enum class reparse_state { no, yes, indeterminate };
   // std::rename is atomic within one POSIX filesystem and replaces the target
   // in a single step.
   if (std::rename(staging.string().c_str(), target.string().c_str()) == 0) {
+    // The new name has to reach the device as well.
+    const std::filesystem::path parent = target.parent_path();
+    if (!flush_to_device(parent.empty() ? std::filesystem::path(".") : parent)) {
+      return compose(ErrorCode::PersistenceIoFailure, "could not flush the directory of",
+                     target.string());
+    }
     return Status();
   }
   return compose(ErrorCode::PersistenceIoFailure,
@@ -364,6 +395,12 @@ enum class reparse_state { no, yes, indeterminate };
       return compose(ErrorCode::PersistenceIoFailure, "could not close staging file",
                      staging.string());
     }
+  }
+  if (!flush_to_device(staging)) {
+    std::error_code ignored;
+    std::filesystem::remove(staging, ignored);
+    return compose(ErrorCode::PersistenceIoFailure, "could not flush staging file",
+                   staging.string());
   }
   // The staging file is unconditional cleanup: it must not survive either the
   // success or the failure branch.
@@ -877,10 +914,12 @@ Result<std::filesystem::path> make_unique_directory(const std::filesystem::path&
       }
       return Result<std::filesystem::path>(candidate);
     }
-    if (create_failure) {
-      // A concurrent creator won the race; the next counter value is tried.
-      continue;
+    if (create_failure && create_failure != std::errc::file_exists) {
+      // Trying the next name would fail the same way, for ever.
+      return compose(ErrorCode::IoFailure, "cannot create unique directory",
+                     candidate.string());
     }
+    // A concurrent creator won the race; the next counter value is tried.
   }
 }
 

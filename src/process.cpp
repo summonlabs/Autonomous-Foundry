@@ -31,6 +31,7 @@
 #include <fstream>
 #include <ios>
 #include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -67,6 +68,11 @@ constexpr int kTransientDirectoryAttempts = 64;
 
 std::atomic<std::uint64_t> g_transient_counter{0};
 std::atomic<std::uint64_t> g_spawn_counter{0};
+
+/// Held while an inheritable handle exists. A child started at the same moment by
+/// another thread would inherit it too, and a pipe whose write end sits in an
+/// unrelated process does not end before that process does.
+std::mutex g_spawn_mutex;
 
 /// Build a failure Status from a literal or an assembled message.
 Status af_status(ErrorCode code, std::string_view message) {
@@ -238,8 +244,8 @@ struct PlatformProcess {
   }
 };
 
-Status wait_for_exit(native_handle_t process) {
-  const DWORD waited = ::WaitForSingleObject(process, INFINITE);
+Status wait_for_exit(PlatformProcess& process) {
+  const DWORD waited = ::WaitForSingleObject(process.process, INFINITE);
   if (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) {
     return Status();
   }
@@ -251,8 +257,8 @@ Status wait_for_exit(native_handle_t process) {
                    "WaitForSingleObject returned wait result " + std::to_string(waited));
 }
 
-bool process_is_running(native_handle_t process) {
-  return ::WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+bool process_is_running(PlatformProcess& process) {
+  return ::WaitForSingleObject(process.process, 0) == WAIT_TIMEOUT;
 }
 
 void close_descriptor(native_handle_t& handle) noexcept {
@@ -328,32 +334,83 @@ bool handle_is_valid(native_handle_t handle) noexcept { return handle >= 0; }
 
 constexpr native_handle_t kNoHandle = -1;
 
+/// The environment of a child: the inherited one, if asked for, overlaid with the
+/// explicit values.
+Result<std::vector<std::string>> build_environment(const ChildProcessOptions& options) {
+  std::map<std::string, std::string> merged;
+  if (options.inherit_environment) {
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+      const std::string text(*entry);
+      const std::size_t separator = text.find('=');
+      if (separator != std::string::npos && separator != 0) {
+        merged[text.substr(0, separator)] = text.substr(separator + 1);
+      }
+    }
+  }
+  for (const auto& entry : options.environment) {
+    if (entry.first.empty() || entry.first.find('=') != std::string::npos) {
+      return af_status(ErrorCode::InvalidArgument,
+                       "environment variable name '" + entry.first +
+                           "' is empty or contains '='");
+    }
+    merged[entry.first] = entry.second;
+  }
+  std::vector<std::string> environment;
+  for (const auto& entry : merged) {
+    environment.push_back(entry.first + "=" + entry.second);
+  }
+  return environment;
+}
+
+std::vector<char*> pointers_to(std::vector<std::string>& values) {
+  std::vector<char*> pointers;
+  pointers.reserve(values.size() + 1);
+  for (std::string& value : values) {
+    pointers.push_back(value.data());
+  }
+  pointers.push_back(nullptr);
+  return pointers;
+}
+
+int add_working_directory(posix_spawn_file_actions_t* actions,
+                          const std::filesystem::path& directory) {
+  return directory.empty() ? 0 : posix_spawn_file_actions_addchdir_np(actions, directory.c_str());
+}
+
 struct PlatformProcess {
   native_handle_t process{kNoHandle};
   std::uint32_t process_id{0};
+  /// The exit status, once the child was reaped. It can be collected only once.
+  bool reaped{false};
+  int status{0};
 
   void close_handles() noexcept {
     // The child is reaped by waitpid, so no handle needs releasing.
   }
 };
 
-Status wait_for_exit(native_handle_t process) {
-  int status = 0;
-  for (;;) {
-    const pid_t waited = ::waitpid(static_cast<pid_t>(process), &status, 0);
+Status wait_for_exit(PlatformProcess& process) {
+  while (!process.reaped) {
+    const pid_t waited = ::waitpid(static_cast<pid_t>(process.process), &process.status, 0);
     if (waited >= 0) {
-      return Status();
+      process.reaped = true;
+      break;
     }
     if (errno != EINTR) {
       return af_status(ErrorCode::ProcessWaitFailure,
                        "waitpid failed with errno " + std::to_string(errno));
     }
   }
+  return Status();
 }
-
-bool process_is_running(native_handle_t process) {
-  int status = 0;
-  return ::waitpid(static_cast<pid_t>(process), &status, WNOHANG) == 0;
+bool process_is_running(PlatformProcess& process) {
+  if (process.reaped) {
+    return false;
+  }
+  const pid_t waited =
+      ::waitpid(static_cast<pid_t>(process.process), &process.status, WNOHANG);
+  process.reaped = waited > 0;
+  return waited == 0;
 }
 
 void close_descriptor(native_handle_t& handle) noexcept {
@@ -440,6 +497,7 @@ Result<ProcessResult> run_process(const ChildProcessOptions& options) {
                      "CreateProcessW");
   }
 
+  std::unique_lock<std::mutex> spawning(g_spawn_mutex);
   native_handle_t pipe_read = kNoHandle;
   native_handle_t pipe_write = kNoHandle;
   if (options.capture_output) {
@@ -495,6 +553,7 @@ Result<ProcessResult> run_process(const ChildProcessOptions& options) {
   // The parent's copy of the write end goes away immediately, whatever
   // happened, or the read end would never see end of stream.
   close_descriptor(pipe_write);
+  spawning.unlock();
 
   if (created == 0) {
     close_descriptor(pipe_read);
@@ -512,7 +571,9 @@ Result<ProcessResult> run_process(const ChildProcessOptions& options) {
     close_descriptor(pipe_read);
   }
 
-  AF_TRY(wait_for_exit(information.hProcess));
+  PlatformProcess waited;
+  waited.process = information.hProcess;
+  AF_TRY(wait_for_exit(waited));
 
   DWORD exit_code = 0;
   if (::GetExitCodeProcess(information.hProcess, &exit_code) == 0) {
@@ -534,6 +595,10 @@ Result<ProcessResult> run_process(const ChildProcessOptions& options) {
   result.standard_error = result.standard_output;
   return result;
 #else
+  std::vector<std::string> owned_environment;
+  AF_TRY_ASSIGN(owned_environment, build_environment(options));
+  std::vector<char*> environment_vector = pointers_to(owned_environment);
+  std::unique_lock<std::mutex> spawning(g_spawn_mutex);
   int pipe_descriptors[2] = {-1, -1};
   if (options.capture_output && ::pipe(pipe_descriptors) != 0) {
     return af_status(ErrorCode::ProcessSpawnFailure,
@@ -552,45 +617,20 @@ Result<ProcessResult> run_process(const ChildProcessOptions& options) {
   }
   argument_vector.push_back(nullptr);
 
-  std::vector<std::string> owned_environment;
-  if (!options.inherit_environment) {
-    for (std::map<std::string, std::string>::const_iterator entry = options.environment.begin();
-         entry != options.environment.end(); ++entry) {
-      if (entry->first.empty() || entry->first.find('=') != std::string::npos) {
-        if (handle_is_valid(pipe_descriptors[0])) {
-          ::close(pipe_descriptors[0]);
-        }
-        if (handle_is_valid(pipe_descriptors[1])) {
-          ::close(pipe_descriptors[1]);
-        }
-        return af_status(ErrorCode::InvalidArgument,
-                         "environment variable name '" + entry->first +
-                             "' is empty or contains '='");
-      }
-      owned_environment.push_back(entry->first + "=" + entry->second);
-    }
-  }
-  std::vector<char*> environment_vector;
-  if (options.inherit_environment) {
-    environment_vector.push_back(nullptr);
-  } else {
-    for (std::size_t index = 0; index < owned_environment.size(); ++index) {
-      environment_vector.push_back(owned_environment[index].data());
-    }
-    environment_vector.push_back(nullptr);
-  }
-
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
   if (handle_is_valid(pipe_descriptors[1])) {
     posix_spawn_file_actions_adddup2(&actions, pipe_descriptors[1], STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, pipe_descriptors[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&actions, pipe_descriptors[0]);
+    posix_spawn_file_actions_addclose(&actions, pipe_descriptors[1]);
   }
-
   pid_t child = -1;
-  const int spawned = ::posix_spawn(&child, owned_arguments[0].c_str(), &actions, nullptr,
-                                    argument_vector.data(), environment_vector.data());
+  int spawned = add_working_directory(&actions, options.working_directory);
+  if (spawned == 0) {
+    spawned = ::posix_spawn(&child, owned_arguments[0].c_str(), &actions, nullptr,
+                            argument_vector.data(), environment_vector.data());
+  }
   posix_spawn_file_actions_destroy(&actions);
 
   if (spawned != 0) {
@@ -608,6 +648,7 @@ Result<ProcessResult> run_process(const ChildProcessOptions& options) {
   if (handle_is_valid(pipe_descriptors[1])) {
     ::close(pipe_descriptors[1]);
   }
+  spawning.unlock();
   if (handle_is_valid(pipe_descriptors[0])) {
     drain_capture(pipe_descriptors[0], result.standard_output, options.max_capture_bytes,
                   result.output_truncated);
@@ -656,7 +697,7 @@ ManagedProcess::~ManagedProcess() {
   if (impl_ == nullptr) {
     return;
   }
-  if (impl_->process.process_id != 0 && process_is_running(impl_->process.process)) {
+  if (impl_->process.process_id != 0 && process_is_running(impl_->process)) {
     // Never leave a child running behind a destroyed handle.
     const Status killed = kill();
     if (!killed.ok()) {
@@ -727,6 +768,7 @@ Status ManagedProcess::start(const ChildProcessOptions& options) {
                      "CreateProcessW");
   }
 
+  const std::lock_guard<std::mutex> spawning(g_spawn_mutex);
   SECURITY_ATTRIBUTES attributes{};
   attributes.nLength = sizeof(attributes);
   attributes.bInheritHandle = TRUE;
@@ -779,6 +821,10 @@ Status ManagedProcess::start(const ChildProcessOptions& options) {
   log_path_ = log_file;
   return Status();
 #else
+  std::vector<std::string> owned_environment;
+  AF_TRY_ASSIGN(owned_environment, build_environment(effective));
+  std::vector<char*> environment_vector = pointers_to(owned_environment);
+  const std::lock_guard<std::mutex> spawning(g_spawn_mutex);
   const int log_descriptor = ::open(log_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (log_descriptor < 0) {
     return af_status(ErrorCode::IoFailure,
@@ -796,32 +842,17 @@ Status ManagedProcess::start(const ChildProcessOptions& options) {
   }
   argument_vector.push_back(nullptr);
 
-  std::vector<std::string> owned_environment;
-  if (!effective.inherit_environment) {
-    for (std::map<std::string, std::string>::const_iterator entry = effective.environment.begin();
-         entry != effective.environment.end(); ++entry) {
-      owned_environment.push_back(entry->first + "=" + entry->second);
-    }
-  }
-  std::vector<char*> environment_vector;
-  if (effective.inherit_environment) {
-    environment_vector.push_back(nullptr);
-  } else {
-    for (std::size_t index = 0; index < owned_environment.size(); ++index) {
-      environment_vector.push_back(owned_environment[index].data());
-    }
-    environment_vector.push_back(nullptr);
-  }
-
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_adddup2(&actions, log_descriptor, STDOUT_FILENO);
   posix_spawn_file_actions_adddup2(&actions, log_descriptor, STDERR_FILENO);
   posix_spawn_file_actions_addclose(&actions, log_descriptor);
-
   pid_t child = -1;
-  const int spawned = ::posix_spawn(&child, owned_arguments[0].c_str(), &actions, nullptr,
-                                    argument_vector.data(), environment_vector.data());
+  int spawned = add_working_directory(&actions, effective.working_directory);
+  if (spawned == 0) {
+    spawned = ::posix_spawn(&child, owned_arguments[0].c_str(), &actions, nullptr,
+                            argument_vector.data(), environment_vector.data());
+  }
   posix_spawn_file_actions_destroy(&actions);
   ::close(log_descriptor);
   if (spawned != 0) {
@@ -842,7 +873,7 @@ bool ManagedProcess::running() const {
       !handle_is_valid(impl_->process.process)) {
     return false;
   }
-  return process_is_running(impl_->process.process);
+  return process_is_running(impl_->process);
 }
 
 Status ManagedProcess::kill() {
@@ -855,7 +886,9 @@ Status ManagedProcess::kill() {
                      win32_failure("TerminateProcess", ::GetLastError()));
   }
 #else
-  if (::kill(static_cast<pid_t>(impl_->process.process), SIGKILL) != 0 && errno != ESRCH) {
+  // A reaped child's number may already belong to another process.
+  if (!impl_->process.reaped &&
+      ::kill(static_cast<pid_t>(impl_->process.process), SIGKILL) != 0 && errno != ESRCH) {
     return af_status(ErrorCode::ProcessWaitFailure,
                      "kill failed with errno " + std::to_string(errno));
   }
@@ -868,7 +901,7 @@ Status ManagedProcess::wait(int* exit_code) {
   if (impl_ == nullptr || impl_->process.process_id == 0) {
     return af_status(ErrorCode::NotConnected, "no process has been started");
   }
-  AF_TRY(wait_for_exit(impl_->process.process));
+  AF_TRY(wait_for_exit(impl_->process));
 
   int code = 0;
 #if defined(_WIN32)
@@ -879,11 +912,7 @@ Status ManagedProcess::wait(int* exit_code) {
   }
   code = static_cast<int>(value);
 #else
-  int status = 0;
-  if (::waitpid(static_cast<pid_t>(impl_->process.process), &status, WNOHANG) < 0) {
-    return af_status(ErrorCode::ProcessWaitFailure,
-                     "waitpid failed with errno " + std::to_string(errno));
-  }
+  const int status = impl_->process.status;
   code = WIFEXITED(status) ? WEXITSTATUS(status) : status;
 #endif
   if (exit_code != nullptr) {

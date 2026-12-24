@@ -283,7 +283,7 @@ The tree contains the complete runtime: the library sources in `src/`, the publi
 ctest --test-dir build --output-on-failure
 ```
 
-The CTest suite registers `af_core_tests` for the core suite and, when the front ends are built, `af_distributed_tests` for the multiprocess suite. Both are the same harness with a different set of registered cases.
+The CTest suite registers `af_core_tests` for the core suite and, when the front ends are built, `af_distributed_tests` for the multiprocess suite and `af_contract_tests` for the contract cases. All are the same harness with a different set of registered cases.
 
 Run one case by its 1-based index or by its stable `suite::case` name:
 

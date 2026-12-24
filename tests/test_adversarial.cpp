@@ -553,7 +553,7 @@ AF_TEST_CASE(adversarial, duplicate_and_late_evaluations_are_refused) {
   const Result<PublicationOutcome> third_published = third.core.publish_candidate(
       third_attempt.authority, solution_artifacts(af_test::reference_solution_source(0)),
       "strategy-1");
-  REQUIRE_VALUE(af_ctx, PublicationOutcome, third_outcome, third_published);
+  EXPECT_OK(af_ctx, third_published);
   REQUIRE_VALUE(af_ctx, PopulationRecord, third_population,
                 third.core.population(third_attempt.authority.population));
   const Status cancelled_population = third.core.cancel_population(

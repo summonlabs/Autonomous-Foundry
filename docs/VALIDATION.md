@@ -97,7 +97,7 @@ These options apply to first-party targets only. External headers pulled in by t
 ctest --test-dir build --output-on-failure
 ```
 
-CTest registers `af_core_tests` for the core suite and, when the front ends are built, `af_distributed_tests` for the multiprocess suite. Run one of them directly:
+CTest registers `af_core_tests` for the core suite and, when the front ends are built, `af_distributed_tests` for the multiprocess suite and `af_contract_tests` for the contract cases. Run one of them directly:
 
 ```
 ctest --test-dir build -R af_core_tests --output-on-failure

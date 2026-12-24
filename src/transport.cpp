@@ -26,10 +26,13 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -65,6 +68,7 @@ using socket_length_t = int;
 #  include <fcntl.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
+#  include <poll.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
 using socket_length_t = socklen_t;
@@ -84,8 +88,9 @@ namespace autonomous_foundry {
 
 namespace {
 
-/// Live SocketSubsystem instances. WSAStartup runs for the first one and
-/// WSACleanup for the last one.
+/// WSAStartup counts its own references. ensure_initialized() takes one for the
+/// lifetime of the process, because its callers never give one back, and every
+/// SocketSubsystem instance takes and returns its own.
 std::mutex g_subsystem_mutex;
 int g_subsystem_references = 0;
 bool g_subsystem_ready = false;
@@ -98,6 +103,18 @@ constexpr std::size_t kReceiveChunkBytes = 64u * 1024u;
 constexpr std::size_t kInitialReadBufferBytes = 8u * 1024u;
 
 constexpr int kBacklog = SOMAXCONN;
+
+/// How long a socket thread sleeps before it looks whether it should stop. It
+/// limits nothing else.
+constexpr int kSocketTickMilliseconds = 100;
+
+#if defined(_WIN32)
+constexpr int kSendFlags = 0;
+#else
+/// A peer that went away is an error of this connection, not a signal that
+/// ends the process.
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
 
 #if defined(_WIN32)
 
@@ -332,6 +349,64 @@ std::string describe_socket_error(int code) {
   return text;
 }
 
+/// True for an error that says nothing about the connection.
+bool socket_error_is_transient(int code) noexcept {
+#if defined(_WIN32)
+  return code == WSAEWOULDBLOCK || code == WSAEINTR;
+#else
+  return code == EAGAIN || code == EWOULDBLOCK || code == EINTR;
+#endif
+}
+
+/// Wait up to one tick until the socket can be read from or written to. An
+/// error counts as ready: the following operation reports it.
+bool wait_ready(native_socket_t socket, bool writing) noexcept {
+#if defined(_WIN32)
+  fd_set wanted;
+  fd_set failed;
+  FD_ZERO(&wanted);
+  FD_ZERO(&failed);
+  FD_SET(socket, &wanted);
+  FD_SET(socket, &failed);
+  timeval tick{};
+  tick.tv_usec = kSocketTickMilliseconds * 1000;
+  return ::select(0, writing ? nullptr : &wanted, writing ? &wanted : nullptr, &failed, &tick) !=
+         0;
+#else
+  pollfd entry{};
+  entry.fd = socket;
+  entry.events = writing ? POLLOUT : POLLIN;
+  return ::poll(&entry, 1, kSocketTickMilliseconds) != 0;
+#endif
+}
+
+bool set_blocking(native_socket_t socket, bool blocking) noexcept {
+#if defined(_WIN32)
+  u_long nonblocking = blocking ? 0u : 1u;
+  return ::ioctlsocket(socket, static_cast<long>(FIONBIO), &nonblocking) == 0;
+#else
+  const int flags = ::fcntl(socket, F_GETFL, 0);
+  return flags >= 0 && ::fcntl(socket, F_SETFL, blocking ? (flags & ~O_NONBLOCK)
+                                                         : (flags | O_NONBLOCK)) == 0;
+#endif
+}
+
+/// A child process must not inherit a socket: it would keep the port or the
+/// connection open after this process is gone.
+bool clear_inheritance(native_socket_t socket) noexcept {
+#if defined(_WIN32)
+  return ::SetHandleInformation(reinterpret_cast<HANDLE>(socket), HANDLE_FLAG_INHERIT, 0) != 0;
+#else
+  return ::fcntl(socket, F_SETFD, FD_CLOEXEC) == 0;
+#endif
+}
+
+bool enable_option(native_socket_t socket, int level, int option) noexcept {
+  const int enabled = 1;
+  return ::setsockopt(socket, level, option, reinterpret_cast<const char*>(&enabled),
+                      static_cast<socket_length_t>(sizeof(enabled))) != SOCKET_ERROR;
+}
+
 /// Build a failure Status from a literal or an assembled message. The explicit
 /// string_view parameter removes the ambiguity between Status' string and
 /// string_view constructors for a plain string literal argument.
@@ -482,32 +557,25 @@ sockaddr_in6 make_address_v6(const Endpoint& endpoint) noexcept {
 // ---------------------------------------------------------------------------
 
 SocketSubsystem::SocketSubsystem() {
-  const Status status = ensure_initialized();
-  if (!status.ok()) {
-    return;
-  }
-  const std::lock_guard<std::mutex> guard(g_subsystem_mutex);
-  if (g_subsystem_ready) {
-    ++g_subsystem_references;
-  }
-}
-
-SocketSubsystem::~SocketSubsystem() {
 #if defined(_WIN32)
-  bool last = false;
-  {
-    const std::lock_guard<std::mutex> guard(g_subsystem_mutex);
-    if (g_subsystem_references > 0) {
-      --g_subsystem_references;
-    }
-    last = (g_subsystem_references == 0) && g_subsystem_ready;
-  }
-  if (last) {
-    ::WSACleanup();
+  const std::lock_guard<std::mutex> guard(g_subsystem_mutex);
+  WSADATA data{};
+  counted_ = ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  if (counted_) {
+    ++g_subsystem_references;
   }
 #endif
 }
-
+SocketSubsystem::~SocketSubsystem() {
+#if defined(_WIN32)
+  if (!counted_) {
+    return;
+  }
+  const std::lock_guard<std::mutex> guard(g_subsystem_mutex);
+  --g_subsystem_references;
+  ::WSACleanup();
+#endif
+}
 Status SocketSubsystem::ensure_initialized() {
 #if defined(_WIN32)
   int failure = 0;
@@ -539,7 +607,7 @@ Status SocketSubsystem::ensure_initialized() {
 bool SocketSubsystem::initialized() noexcept {
 #if defined(_WIN32)
   const std::lock_guard<std::mutex> guard(g_subsystem_mutex);
-  return g_subsystem_ready;
+  return g_subsystem_ready || g_subsystem_references > 0;
 #else
   return true;
 #endif
@@ -625,6 +693,22 @@ Result<Endpoint> parse_endpoint(std::string_view text) {
 // ---------------------------------------------------------------------------
 // TcpListener
 // ---------------------------------------------------------------------------
+struct TcpListener::Shared {
+  std::mutex mutex;
+  std::condition_variable idle;
+  bool closed{false};
+  int accepting{0};
+  SocketHandle socket;
+};
+
+bool TcpListener::valid() const noexcept {
+  if (!shared_) {
+    return false;
+  }
+  const std::lock_guard<std::mutex> guard(shared_->mutex);
+  return !shared_->closed;
+}
+
 
 Result<TcpListener> TcpListener::bind(const Endpoint& endpoint) {
   AF_TRY(SocketSubsystem::ensure_initialized());
@@ -646,21 +730,22 @@ Result<TcpListener> TcpListener::bind(const Endpoint& endpoint) {
   // take over a port this listener already owns. SO_REUSEADDR on Windows means
   // the opposite of its POSIX meaning, so it is only a last resort for a
   // platform that does not implement the exclusive option.
-  {
-    const BOOL exclusive = TRUE;
-    if (::setsockopt(native_socket_from_raw(socket.raw()), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-                     reinterpret_cast<const char*>(&exclusive),
-                     static_cast<int>(sizeof(exclusive))) == SOCKET_ERROR) {
-      const BOOL reuse = TRUE;
-      if (::setsockopt(native_socket_from_raw(socket.raw()), SOL_SOCKET, SO_REUSEADDR,
-                       reinterpret_cast<const char*>(&reuse),
-                       static_cast<int>(sizeof(reuse))) == SOCKET_ERROR) {
-        return socket_error_status(ErrorCode::TransportFailure, "setsockopt(bind)",
-                                   last_native_socket_error());
-      }
-    }
+  if (!enable_option(raw, SOL_SOCKET, SO_EXCLUSIVEADDRUSE) &&
+      !enable_option(raw, SOL_SOCKET, SO_REUSEADDR)) {
+    return socket_error_status(ErrorCode::TransportFailure, "setsockopt(bind)",
+                               last_native_socket_error());
+  }
+#else
+  // A restarted coordinator takes its port back although old connections are
+  // still in TIME_WAIT.
+  if (!enable_option(raw, SOL_SOCKET, SO_REUSEADDR)) {
+    return socket_error_status(ErrorCode::TransportFailure, "setsockopt(SO_REUSEADDR)",
+                               last_native_socket_error());
   }
 #endif
+  if (!clear_inheritance(raw)) {
+    return af_status(ErrorCode::TransportFailure, "the listener could not be kept from children");
+  }
 
   socket_length_t address_length = 0;
   sockaddr_storage address{};
@@ -711,47 +796,78 @@ Result<TcpListener> TcpListener::bind(const Endpoint& endpoint) {
     return af_status(ErrorCode::Internal, "listener bound but the operating system reported port 0");
   }
 
+  // accept() waits for a connection and for close() at the same time.
+  if (!set_blocking(raw, false)) {
+    return socket_error_status(ErrorCode::TransportFailure, "ioctl(listener)",
+                               last_native_socket_error());
+  }
   TcpListener listener;
-  listener.socket_ = std::move(socket);
+  listener.shared_ = std::make_shared<Shared>();
+  listener.shared_->socket = std::move(socket);
   listener.port_ = port;
   return listener;
 }
 
 Result<SocketHandle> TcpListener::accept() {
-  if (!socket_.valid()) {
+  const std::shared_ptr<Shared> shared = shared_;
+  if (!shared) {
     return af_status(ErrorCode::ConnectionClosed, "accept on a listener that is not bound");
   }
-
-  sockaddr_storage peer{};
-  socket_length_t peer_length = static_cast<socket_length_t>(sizeof(peer));
-  const native_socket_t accepted =
-      ::accept(native_socket_from_raw(socket_.raw()), reinterpret_cast<sockaddr*>(&peer), &peer_length);
-  if (!handle_is_valid(accepted)) {
-    const int native = last_native_socket_error();
-    // Closing the listening socket interrupts a blocked accept. That is a
-    // shutdown, not a transport failure.
-    if (!socket_.valid()) {
-      return af_status(ErrorCode::ConnectionClosed,
-                    "listener closed while a connection was pending: " +
-                        describe_socket_error(native));
+  {
+    const std::lock_guard<std::mutex> guard(shared->mutex);
+    if (shared->closed) {
+      return af_status(ErrorCode::ConnectionClosed, "accept on a listener that is closed");
     }
-    if (socket_error_is_disconnect()) {
-      return af_status(ErrorCode::ConnectionClosed,
-                    "connection abandoned before it was accepted: " +
-                        describe_socket_error(native));
-    }
-    return socket_error_status(ErrorCode::TransportFailure, "accept", native);
+    ++shared->accepting;
   }
-
-  SocketHandle connection(raw_from_native_socket(accepted));
-  AF_TRY(configure_socket(connection));
-  return connection;
+  struct Leave {
+    Shared& shared;
+    ~Leave() {
+      {
+        const std::lock_guard<std::mutex> guard(shared.mutex);
+        --shared.accepting;
+      }
+      shared.idle.notify_all();
+    }
+  } leave{*shared};
+  const native_socket_t listening = native_socket_from_raw(shared->socket.raw());
+  for (;;) {
+    {
+      const std::lock_guard<std::mutex> guard(shared->mutex);
+      if (shared->closed) {
+        return af_status(ErrorCode::ConnectionClosed, "the listener was closed");
+      }
+    }
+    if (!wait_ready(listening, false)) {
+      continue;
+    }
+    const native_socket_t accepted = ::accept(listening, nullptr, nullptr);
+    if (!handle_is_valid(accepted)) {
+      const int native = last_native_socket_error();
+      if (socket_error_is_transient(native)) {
+        continue;
+      }
+      return socket_error_status(ErrorCode::TransportFailure, "accept", native);
+    }
+    SocketHandle connection(raw_from_native_socket(accepted));
+    // Windows hands the mode of the listener on to the accepted socket.
+    if (!set_blocking(accepted, true)) {
+      return socket_error_status(ErrorCode::TransportFailure, "ioctl(accepted)",
+                                 last_native_socket_error());
+    }
+    AF_TRY(configure_socket(connection));
+    return connection;
+  }
 }
-
 void TcpListener::close() {
-  // Closing the listening socket is the only mechanism that unblocks a caller
-  // parked in accept(); the failing accept then observes an invalid handle.
-  socket_.close();
+  const std::shared_ptr<Shared> shared = shared_;
+  if (!shared) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(shared->mutex);
+  shared->closed = true;
+  shared->idle.wait(lock, [&shared] { return shared->accepting == 0; });
+  shared->socket.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -801,20 +917,14 @@ Status configure_socket(SocketHandle& socket) {
   }
   const native_socket_t raw = native_socket_from_raw(socket.raw());
 
-  const BOOL nodelay = TRUE;
-  if (::setsockopt(raw, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
-                   static_cast<int>(sizeof(nodelay))) == SOCKET_ERROR) {
+  if (!enable_option(raw, IPPROTO_TCP, TCP_NODELAY)) {
     return socket_error_status(ErrorCode::TransportFailure, "setsockopt(TCP_NODELAY)",
                                last_native_socket_error());
   }
-
-  const BOOL keepalive = TRUE;
-  if (::setsockopt(raw, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive),
-                   static_cast<int>(sizeof(keepalive))) == SOCKET_ERROR) {
+  if (!enable_option(raw, SOL_SOCKET, SO_KEEPALIVE)) {
     return socket_error_status(ErrorCode::TransportFailure, "setsockopt(SO_KEEPALIVE)",
                                last_native_socket_error());
   }
-
 #if defined(_WIN32)
   // Keepalive with an actually useful probe interval; the Windows default is
   // two hours, which tells a coordinator nothing about a dead worker.
@@ -838,22 +948,15 @@ Status configure_socket(SocketHandle& socket) {
   option.l_onoff = 1;
   option.l_linger = 0;
   if (::setsockopt(raw, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&option),
-                   static_cast<int>(sizeof(option))) == SOCKET_ERROR) {
+                   static_cast<socket_length_t>(sizeof(option))) == SOCKET_ERROR) {
     return socket_error_status(ErrorCode::TransportFailure, "setsockopt(SO_LINGER)",
                                last_native_socket_error());
   }
 
-#if defined(_WIN32)
-  // A child process must not inherit this socket. CreateProcess inherits every
-  // inheritable handle, so the flag has to be cleared explicitly.
-  if (::SetHandleInformation(reinterpret_cast<HANDLE>(raw), HANDLE_FLAG_INHERIT, 0) == 0) {
-    const int native = static_cast<int>(::GetLastError());
+  if (!clear_inheritance(raw)) {
     return af_status(ErrorCode::TransportFailure,
-                  "SetHandleInformation(clear inherit) failed with Win32 error " +
-                      std::to_string(native));
+                     "the socket could not be kept from child processes");
   }
-#endif
-
   return Status();
 }
 
@@ -940,17 +1043,36 @@ Status Connection::start() {
   // so the object outlives both of its threads even when the owner releases it
   // from inside one of the callbacks those threads deliver.
   const std::shared_ptr<Connection> self = shared_from_this();
-
+  // Both loops wait for data and for the end of the connection at once.
+  if (!set_blocking(native_socket_from_raw(socket_.raw()), false)) {
+    started_.store(false, std::memory_order_release);
+    return socket_error_status(ErrorCode::TransportFailure, "ioctl(connection)",
+                               last_native_socket_error());
+  }
+  {
+    const std::lock_guard<std::mutex> guard(threads_mutex_);
+    threads_ = 2;
+  }
   try {
-    reader_ = std::thread([this, self] { reader_loop(); });
+    reader_ = std::thread([this, self] {
+      reader_loop();
+      thread_finished();
+    });
   } catch (...) {
+    thread_finished();
+    thread_finished();
     started_.store(false, std::memory_order_release);
     return af_status(ErrorCode::ResourceExhausted, "could not create the connection reader thread");
   }
 
   try {
-    writer_ = std::thread([this, self] { writer_loop(); });
+    writer_ = std::thread([this, self] {
+      writer_loop();
+      thread_finished();
+    });
   } catch (...) {
+    thread_finished();
+    closed_.store(true, std::memory_order_release);
     {
       const std::lock_guard<std::mutex> guard(queue_mutex_);
       writer_stop_ = true;
@@ -965,19 +1087,64 @@ Status Connection::start() {
   return Status();
 }
 
-void Connection::shutdown_socket() { socket_.close(); }
+void Connection::shutdown_socket() {
+  // Ends the traffic and wakes both threads. The handle itself stays valid
+  // until they are gone.
+  if (socket_.valid()) {
+#if defined(_WIN32)
+    ::shutdown(native_socket_from_raw(socket_.raw()), SD_BOTH);
+#else
+    ::shutdown(native_socket_from_raw(socket_.raw()), SHUT_RDWR);
+#endif
+  }
+}
+
+void Connection::thread_finished() {
+  {
+    const std::lock_guard<std::mutex> guard(threads_mutex_);
+    --threads_;
+  }
+  threads_done_.notify_all();
+}
+
+void Connection::join() {
+  const std::thread::id current = std::this_thread::get_id();
+  if (reader_.get_id() == current || writer_.get_id() == current) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(threads_mutex_);
+  threads_done_.wait(lock, [this] { return threads_ == 0; });
+}
+
+void Connection::finish(const Status& reason) {
+  {
+    const std::lock_guard<std::mutex> guard(queue_mutex_);
+    if (finishing_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire)) {
+      return;
+    }
+    finish_reason_ = reason;
+    finishing_.store(true, std::memory_order_release);
+  }
+  queue_cv_.notify_all();
+  if (!started_.load(std::memory_order_acquire)) {
+    request_close(reason);
+  }
+}
 
 void Connection::request_close(const Status& reason) {
   bool expected = false;
-  if (!closed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-    return;
+  {
+    // Under the queue lock, so the writer cannot miss it on its way to sleep.
+    const std::lock_guard<std::mutex> guard(queue_mutex_);
+    if (!closed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return;
+    }
   }
   {
     const std::lock_guard<std::mutex> guard(close_mutex_);
     close_reason_ = reason;
   }
-  // Closing the socket is what unblocks a reader parked in recv and a writer
-  // parked in send. Both threads then observe closed_ and unwind.
+  queue_cv_.notify_all();
   shutdown_socket();
   if (callbacks_.on_closed) {
     callbacks_.on_closed(close_reason_);
@@ -1025,6 +1192,10 @@ void Connection::reader_loop() {
       }
       Frame frame = std::move(decoded).value();
       buffer.erase(0, consumed);
+      if (closed() || finishing()) {
+        // Whatever the peer sent after that is not delivered any more.
+        return;
+      }
       if (callbacks_.on_frame) {
         callbacks_.on_frame(frame);
       }
@@ -1032,9 +1203,20 @@ void Connection::reader_loop() {
     if (!reason.ok()) {
       break;
     }
-
+    while (!closed() && !finishing() && !wait_ready(raw, false)) {
+    }
+    if (closed() || finishing()) {
+      return;
+    }
+#if defined(_WIN32)
     const int received =
         ::recv(raw, scratch.data(), static_cast<int>(kReceiveChunkBytes), 0);
+#else
+    const ssize_t received = ::recv(raw, scratch.data(), kReceiveChunkBytes, 0);
+#endif
+    if (received < 0 && socket_error_is_transient(last_native_socket_error())) {
+      continue;
+    }
     if (received == 0) {
       // Orderly shutdown by the peer.
       break;
@@ -1064,12 +1246,14 @@ void Connection::writer_loop() {
     std::string frame;
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
-      queue_cv_.wait(lock, [this] { return writer_stop_ || !outbound_.empty(); });
+      queue_cv_.wait(lock, [this] {
+        return writer_stop_ || closed() || finishing() || !outbound_.empty();
+      });
+      if (writer_stop_ || closed()) {
+        return;
+      }
       if (outbound_.empty()) {
-        if (writer_stop_) {
-          return;
-        }
-        continue;
+        break;
       }
       frame = std::move(outbound_.front());
       outbound_.pop_front();
@@ -1080,23 +1264,45 @@ void Connection::writer_loop() {
     std::size_t offset = 0;
     while (offset < frame.size()) {
       const std::size_t remaining = frame.size() - offset;
-      const int chunk = remaining > static_cast<std::size_t>(0x7FFFFFFF)
-                            ? 0x7FFFFFFF
-                            : static_cast<int>(remaining);
-      const int sent = ::send(raw, frame.data() + offset, chunk, 0);
-      if (sent < 0) {
-        if (closed_.load(std::memory_order_acquire)) {
+      if (!wait_ready(raw, true)) {
+        if (closed()) {
           return;
         }
-        request_close(socket_error_status(ErrorCode::TransportFailure, "send",
-                                          last_native_socket_error()));
+        if (finishing()) {
+          request_close(finish_reason_);
+          return;
+        }
+        continue;
+      }
+      if (closed()) {
+        return;
+      }
+#if defined(_WIN32)
+      const int sent = ::send(raw, frame.data() + offset,
+                              static_cast<int>(std::min(remaining, kReceiveChunkBytes)),
+                              kSendFlags);
+#else
+      const ssize_t sent = ::send(raw, frame.data() + offset,
+                                  std::min(remaining, kReceiveChunkBytes), kSendFlags);
+#endif
+      if (sent < 0) {
+        const int native = last_native_socket_error();
+        if (socket_error_is_transient(native)) {
+          continue;
+        }
+        request_close(socket_error_status(ErrorCode::TransportFailure, "send", native));
         return;
       }
       offset += static_cast<std::size_t>(sent);
     }
   }
+  // finish(): everything is with the operating system. Closing must not throw
+  // it away again, which the zero linger of configure_socket() would do.
+  linger option{};
+  (void)::setsockopt(raw, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&option),
+                     static_cast<socket_length_t>(sizeof(option)));
+  request_close(finish_reason_);
 }
-
 Status Connection::send(MessageType type, std::string payload) {
   FrameHeader header;
   header.type = type;
@@ -1107,7 +1313,12 @@ Status Connection::send_frame(FrameHeader header, std::string payload) {
   if (closed_.load(std::memory_order_acquire)) {
     return af_status(ErrorCode::ConnectionClosed, "frame not queued: the connection is closed");
   }
-
+  if (payload.size() > static_cast<std::size_t>(kMaxFramePayloadBytes)) {
+    return af_status(ErrorCode::FrameTooLarge,
+                     "a payload of " + std::to_string(payload.size()) +
+                         " bytes exceeds the accepted maximum " +
+                         std::to_string(kMaxFramePayloadBytes));
+  }
   header.payload_length = static_cast<std::uint32_t>(payload.size());
   header.payload_crc32c = crc32c(payload);
   header.sequence = next_sequence();
@@ -1121,7 +1332,7 @@ Status Connection::send_frame(FrameHeader header, std::string payload) {
   std::size_t depth = 0;
   {
     const std::lock_guard<std::mutex> guard(queue_mutex_);
-    if (closed_.load(std::memory_order_acquire)) {
+    if (closed() || finishing()) {
       return af_status(ErrorCode::ConnectionClosed, "frame not queued: the connection is closed");
     }
     outbound_.push_back(std::move(frame));

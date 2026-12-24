@@ -92,6 +92,7 @@
 
 #include "autonomous_foundry/coordinator.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -111,9 +112,11 @@
 #include <vector>
 
 #include "autonomous_foundry/artifact.hpp"
+#include "autonomous_foundry/authority.hpp"
 #include "autonomous_foundry/evaluator.hpp"
 #include "autonomous_foundry/hash.hpp"
 #include "autonomous_foundry/id.hpp"
+#include "autonomous_foundry/limits.hpp"
 #include "autonomous_foundry/reference_task.hpp"
 #include "autonomous_foundry/workspace.hpp"
 #include "local_promotion_sink.hpp"
@@ -197,6 +200,40 @@ void af_report_refused_evidence(const CandidateId candidate, const Status& statu
 /// evidence and still never satisfy a mandatory gate.
 constexpr std::string_view kWorkerSelfReportKey = "worker-self-report";
 
+/// The state file and the promotion directory outlive the workspace root, which
+/// is removed when the coordinator stops.
+[[nodiscard]] Status check_kept_paths(const CoordinatorConfig& config) {
+  if (config.workspace_root.empty()) {
+    return Status();
+  }
+  const auto absolute = [](const std::filesystem::path& path) {
+    std::error_code error;
+    std::filesystem::path result = std::filesystem::weakly_canonical(path, error);
+    if (error) {
+      result = std::filesystem::absolute(path, error).lexically_normal();
+    }
+    return result.has_filename() ? result : result.parent_path();
+  };
+  const std::filesystem::path root = absolute(config.workspace_root);
+  for (const std::filesystem::path* kept :
+       {&config.state_path, &config.promotion_sink_directory}) {
+    if (kept->empty()) {
+      continue;
+    }
+    for (std::filesystem::path at = absolute(*kept);; at = at.parent_path()) {
+      if (at == root) {
+        return Status(ErrorCode::InvalidArgument,
+                      "'" + path_to_utf8(*kept) +
+                          "' lies inside the workspace root, which is removed on shutdown");
+      }
+      if (at == at.parent_path()) {
+        break;
+      }
+    }
+  }
+  return Status();
+}
+
 /// True for a message a worker connection may send to the coordinator.
 [[nodiscard]] bool message_type_is_worker(MessageType type) noexcept {
   switch (type) {
@@ -271,10 +308,7 @@ struct FoundryCoordinator::Impl
   //
   // Counters are written by connection threads, the pump, the pool and the
   // public start/shutdown path, so every increment goes through mutate_stats
-  // under one mutex. The public statistics() accessor returns a reference into
-  // this store, so a concurrent read is a race the frozen public interface does
-  // not let us remove; what this runtime guarantees is that no two counters can
-  // be corrupted and that every mutation is serialized.
+  // under one mutex, and the public statistics() accessor copies them under it.
   mutable std::mutex stats_mutex;
   CoordinatorStatistics statistics;
 
@@ -289,10 +323,11 @@ struct FoundryCoordinator::Impl
   struct RegistryEntry {
     std::shared_ptr<Connection> connection;
     bool is_worker{false};
+    /// Hello was accepted. A connection speaks for one peer only.
+    bool greeted{false};
     bool has_session{false};
     WorkerSessionAuthority session;
-    bool has_authority{false};
-    WorkerOperationAuthority authority;
+    SessionId controller_session;
     bool close_noted{false};
   };
 
@@ -328,7 +363,7 @@ struct FoundryCoordinator::Impl
   /// Guards the set of candidates that already have a job queued, so the pump
   /// can never schedule the same candidate twice.
   std::mutex scheduling_mutex;
-  std::set<CandidateId> scheduled;
+  std::map<CandidateId, PopulationId> scheduled;
 
   // -- pump ----------------------------------------------------------------
 
@@ -370,6 +405,14 @@ struct FoundryCoordinator::Impl
   /// This is a correctness barrier, not a deadline: nothing here bounds how long
   /// a writer is allowed to take.
   std::recursive_mutex durability_mutex;
+
+  /// The last snapshot could not be written, so memory is ahead of the disk. The
+  /// pump writes it again. Guarded by durability_mutex.
+  bool snapshot_pending{false};
+
+  /// Assignments that are Dispatched but could not be sent, because the snapshot
+  /// that says so could not be written. Guarded by durability_mutex.
+  std::map<AttemptId, AttemptPackage> unsent;
   std::condition_variable lifecycle_wake;
   bool start_guard{false};
   std::atomic<bool> started{false};
@@ -385,6 +428,7 @@ struct FoundryCoordinator::Impl
   [[nodiscard]] Status persist(FoundryCore& core_state) {
     FoundrySnapshot snapshot = core_state.snapshot();
     const Status saved = store->save(snapshot);
+    snapshot_pending = !saved.ok();
     if (!saved.ok()) {
       return saved.with_context("writing the durable snapshot");
     }
@@ -410,6 +454,12 @@ struct FoundryCoordinator::Impl
   // -----------------------------------------------------------------------
 
   void acceptor_loop();
+  /// Stop the acceptor, the pump and the pool, in that order.
+  void stop_threads();
+  /// Tell every worker, let every connection deliver what is queued, and wait
+  /// until none of them can call back any more.
+  void close_connections();
+  void drop_connection(std::uint64_t connection_id, const Status& reason);
 
   void note_close(std::uint64_t connection_id, const Status& reason);
 
@@ -438,8 +488,14 @@ struct FoundryCoordinator::Impl
 
   [[nodiscard]] WorkerSessionAuthority worker_authority_of(const WorkerRecord& worker) const;
 
-  [[nodiscard]] ControllerOperationAuthority controller_authority(
-      const ControllerSessionAuthority& session) const;
+  /// A controller message carries the session its connection was given, under
+  /// the current epoch and run.
+  [[nodiscard]] Status check_controller(std::uint64_t connection_id,
+                                        const ControllerSessionAuthority& session) const;
+  /// A worker message cannot name the live session of another connection. A
+  /// stale session is left to the core, which says what is stale about it.
+  [[nodiscard]] Status check_worker_session(std::uint64_t connection_id,
+                                            const WorkerSessionAuthority& named) const;
 
   /// Resolve the population an operation authority names, and refuse an
   /// authority that does not name one at all.
@@ -447,9 +503,11 @@ struct FoundryCoordinator::Impl
       const ControllerOperationAuthority& authority);
 
   void pump_loop();
+  /// True while the population's evaluation concurrency budget has room.
+  [[nodiscard]] bool may_evaluate(const FoundryCore& core_state, PopulationId population);
   void start_evaluations();
   void dispatch_ready_workers();
-  void begin_dispatch(std::uint64_t connection_id, const WorkerRecord& worker,
+  void begin_dispatch(std::uint64_t connection_id, const WorkerSessionAuthority& bound,
                       FoundryCore& core_state);
 
   void enqueue_evaluations(std::deque<EvaluationJob> new_jobs);
@@ -526,9 +584,9 @@ Status FoundryCoordinator::Impl::protocol_violation(const std::uint64_t connecti
   if (connection) {
     // The byte stream is no longer trustworthy: a peer that sent an undecodable
     // frame may be confusing framing with payload, so continuing would only
-    // reinterpret its garbage as protocol. The error response is queued first,
-    // and the connection is then asked to close.
-    connection->request_close(status);
+    // reinterpret its garbage as protocol. The error response is delivered
+    // first, and nothing else the peer sends is looked at.
+    connection->finish(status);
   }
   return replied;
 }
@@ -568,20 +626,40 @@ void FoundryCoordinator::Impl::note_close(const std::uint64_t connection_id,
     const Status disconnected =
         core->worker_disconnected(session, "connection closed: " + reason.message());
     if (disconnected.ok()) {
-      const Status saved = persist(*core);
+      // Nobody is waiting for an answer here. The pump repeats a failed write.
+      (void)persist(*core);
     }
   }
   wake_pump();
+}
+
+void FoundryCoordinator::Impl::drop_connection(const std::uint64_t connection_id,
+                                               const Status& reason) {
+  std::shared_ptr<Connection> connection;
+  {
+    const std::lock_guard<std::mutex> guard(registry_mutex);
+    const auto found_entry = registry.find(connection_id);
+    if (found_entry != registry.end()) {
+      connection = found_entry->second.connection;
+    }
+  }
+  if (connection) {
+    connection->request_close(reason);
+  }
 }
 
 void FoundryCoordinator::Impl::acceptor_loop() {
   for (;;) {
     Result<SocketHandle> accepted = listener->accept();
     if (!accepted.ok()) {
-      // A closed listener is how an accept loop is asked to stop; anything else
-      // is reported and ends the loop, because continuing to spin on a broken
-      // listener would be busy work rather than progress.
-      return;
+      // A closed listener is how an accept loop is asked to stop. Anything else
+      // concerns one connection, for example a peer that was gone before it
+      // could be configured, and must not keep every later one out.
+      if (!listener->valid()) {
+        return;
+      }
+      std::this_thread::sleep_for(kPumpTick);
+      continue;
     }
 
     std::uint64_t connection_id = 0;
@@ -612,8 +690,10 @@ void FoundryCoordinator::Impl::acceptor_loop() {
           impl->handle_frame(connection_id, frame);
         } catch (const std::exception& error) {
           af_report_connection_fault(connection_id, "a frame", error.what());
+          impl->drop_connection(connection_id, Status(ErrorCode::Internal, "a frame failed"));
         } catch (...) {
           af_report_connection_fault(connection_id, "a frame", nullptr);
+          impl->drop_connection(connection_id, Status(ErrorCode::Internal, "a frame failed"));
         }
       }
     };
@@ -729,6 +809,9 @@ void FoundryCoordinator::Impl::handle_frame(const std::uint64_t connection_id, c
       worker_message ? handle_worker_message(connection_id, frame)
                      : handle_controller_message(connection_id, frame);
   if (!handled.ok()) {
+    if (is_stale_authority(handled.code())) {
+      mutate_stats([](CoordinatorStatistics& stats) { stats.stale_rejections += 1; });
+    }
     // A handler failure is a domain rejection, not a framing failure: the peer
     // is told exactly what was rejected and why, and the connection stays open.
     (void)send_error(connection_id, handled.code(), handled.message(), frame.header.type);
@@ -742,6 +825,17 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
     case MessageType::Hello: {
       HelloMessage hello;
       AF_TRY_ASSIGN(hello, decode_hello(frame.payload));
+      {
+        const std::lock_guard<std::mutex> guard(registry_mutex);
+        const auto found_entry = registry.find(connection_id);
+        if (found_entry == registry.end()) {
+          return Status(ErrorCode::NotConnected, "the connection is no longer registered");
+        }
+        if (found_entry->second.greeted) {
+          return Status(ErrorCode::AlreadyExists,
+                        "this connection already established its session");
+        }
+      }
       if (hello.role == SessionRole::Controller) {
         // A controller connection is a session without a worker incarnation. It
         // is answered with the epoch and run it is about to be served by, so the
@@ -750,13 +844,21 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
         // durable state, because a controller holds no durable authority.
         SessionId session;
         {
+          // One session per connection, in the half of the domain the core's
+          // allocator does not reach.
           const std::lock_guard<std::mutex> guard(registry_mutex);
-          const std::uint64_t counter = next_connection_id == 0 ? 1 : next_connection_id;
+          const std::uint64_t counter = connection_id | 0x80000000ull;
           session = StrongId<SessionIdTag>::from_raw(
               (static_cast<std::uint64_t>(IdKind::Session) << detail::kIdKindShift) |
               ((static_cast<std::uint64_t>(core->config().id_salt) & detail::kIdSaltMask)
                << detail::kIdSaltShift) |
               (counter & detail::kIdCounterMask));
+          const auto found_entry = registry.find(connection_id);
+          if (found_entry == registry.end()) {
+            return Status(ErrorCode::NotConnected, "the connection is no longer registered");
+          }
+          found_entry->second.greeted = true;
+          found_entry->second.controller_session = session;
         }
         HelloAckMessage ack;
         ack.coordinator_epoch = core->epoch();
@@ -781,10 +883,6 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
 
       WorkerSessionAuthority authority;
       AF_TRY_ASSIGN(authority, core->register_worker(request));
-      // The registration is durable before the acknowledgement is queued, so a
-      // coordinator that dies here is recovered with the worker already known.
-      AF_TRY(persist(*core));
-
       const WorkerRecord worker = core->worker(request.worker).value();
       {
         const std::lock_guard<std::mutex> guard(registry_mutex);
@@ -793,8 +891,24 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
           return Status(ErrorCode::NotConnected, "the connection disappeared during registration");
         }
         found_entry->second.is_worker = true;
+        found_entry->second.greeted = true;
         found_entry->second.has_session = true;
         found_entry->second.session = authority;
+      }
+      // The registration is durable before the acknowledgement is queued, so a
+      // coordinator that dies here is recovered with the worker already known.
+      if (const Status saved = persist(*core); !saved.ok()) {
+        // The peer never learns this session. Left registered, it would keep
+        // the worker from ever coming back.
+        (void)core->worker_disconnected(authority, "the registration could not be made durable");
+        const std::lock_guard<std::mutex> guard(registry_mutex);
+        const auto found_entry = registry.find(connection_id);
+        if (found_entry != registry.end()) {
+          found_entry->second.is_worker = false;
+          found_entry->second.greeted = false;
+          found_entry->second.has_session = false;
+        }
+        return saved;
       }
 
       HelloAckMessage ack;
@@ -812,6 +926,7 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
     case MessageType::WorkerReady: {
       WorkerReadyMessage ready;
       AF_TRY_ASSIGN(ready, decode_worker_ready(frame.payload));
+      AF_TRY(check_worker_session(connection_id, ready.session));
       AF_TRY(core->worker_ready(ready.session, ready.capability));
       AF_TRY(persist(*core));
       ControlAckMessage ack;
@@ -823,8 +938,10 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
       RevalidateMessage message;
       AF_TRY_ASSIGN(message, decode_revalidate(frame.payload));
       WorkerSessionAuthority fresh;
+      AF_TRY(check_worker_session(connection_id, message.session));
       AF_TRY_ASSIGN(fresh, core->revalidate_worker(message.session, message.detail));
-      AF_TRY(persist(*core));
+      // The connection is bound to the new session first: whatever happens to
+      // the snapshot, a disconnect has to end the session that is live now.
       {
         const std::lock_guard<std::mutex> guard(registry_mutex);
         const auto found_entry = registry.find(connection_id);
@@ -833,6 +950,7 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
           found_entry->second.session = fresh;
         }
       }
+      AF_TRY(persist(*core));
       RevalidateAckMessage ack;
       ack.session = fresh;
       ack.accepted = true;
@@ -855,6 +973,7 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
     case MessageType::AttemptAccepted: {
       AttemptAcceptedMessage message;
       AF_TRY_ASSIGN(message, decode_attempt_accepted(frame.payload));
+      AF_TRY(check_worker_session(connection_id, message.authority.session));
       AF_TRY(core->acknowledge_attempt(message.authority));
       AF_TRY(persist(*core));
       ControlAckMessage ack;
@@ -907,7 +1026,7 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
       claim.decided_epoch = core->epoch();
       claim.diagnostics = message.self_report_detail.empty()
                               ? std::string("worker self report")
-                              : message.self_report_detail;
+                              : message.self_report_detail.substr(0, kMaxDiagnosticsLength);
       (void)core->record_evaluation(std::move(claim));
       (void)persist(*core);
 
@@ -943,6 +1062,20 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
         const auto found_entry = registry.find(connection_id);
         session = found_entry == registry.end() ? WorkerSessionAuthority() : found_entry->second.session;
       }
+      if (frame.header.type == MessageType::AttemptResult) {
+        // The report that follows a publication adds nothing to it. Only an
+        // attempt that ended without output has failed.
+        const Result<AttemptRecord> attempt = core->attempt(authority.attempt);
+        if (attempt.ok() && attempt.value().worker == session.worker &&
+            attempt.value().worker_boot == session.boot &&
+            (attempt.value().state == AttemptState::Published ||
+             attempt.value().state == AttemptState::Evaluating ||
+             attempt.value().state == AttemptState::Completed)) {
+          ControlAckMessage ack;
+          ack.detail = "the result was already published";
+          return reply(connection_id, MessageType::ControlAck, ack);
+        }
+      }
       AF_TRY(core->report_attempt_failure(operation_authority(session, authority), reason));
       AF_TRY(persist(*core));
       ControlAckMessage ack;
@@ -953,8 +1086,7 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
     case MessageType::SelfReport: {
       SelfReportMessage message;
       AF_TRY_ASSIGN(message, decode_self_report(frame.payload));
-      bool has_authority = false;
-      WorkerOperationAuthority authority;
+      WorkerSessionAuthority session;
       {
         const std::lock_guard<std::mutex> guard(registry_mutex);
         const auto entry = registry.find(connection_id);
@@ -962,13 +1094,16 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
           return Status(ErrorCode::NotConnected,
                         "a self report arrived on a connection with no worker session");
         }
-        has_authority = entry->second.has_authority;
-        authority = entry->second.authority;
+        session = entry->second.session;
       }
-      if (!has_authority) {
-        return Status(ErrorCode::NotReady,
-                      "no attempt authority is known for this connection, so the claim cannot be "
-                      "attached to a candidate");
+      // A worker speaks about its own attempt only.
+      const WorkerOperationAuthority& authority = message.authority;
+      AttemptRecord attempt;
+      AF_TRY_ASSIGN(attempt, core->attempt(authority.attempt));
+      if (attempt.worker != session.worker || attempt.worker_boot != session.boot ||
+          attempt.candidate != authority.candidate) {
+        return Status(ErrorCode::StaleAuthority,
+                      "the claim is about an attempt of another worker incarnation");
       }
       EvaluationRecord claim;
       claim.candidate = authority.candidate;
@@ -986,11 +1121,15 @@ Status FoundryCoordinator::Impl::handle_worker_message(const std::uint64_t conne
           message.claimed_success ? EvaluationOutcome::Pass : EvaluationOutcome::Unknown;
       claim.complete = true;
       claim.decided_epoch = core->epoch();
-      claim.diagnostics = message.claim;
+      claim.diagnostics = message.claim.substr(0, kMaxDiagnosticsLength);
       // A duplicate self report for the same candidate generation is expected
       // and harmless: the first complete record is the evidence, and the rest
       // are refused by the core as duplicates.
-      (void)core->record_evaluation(std::move(claim));
+      const Status recorded = core->record_evaluation(std::move(claim));
+      if (!recorded.ok() && recorded.code() != ErrorCode::DuplicateResult) {
+        return recorded;
+      }
+      AF_TRY(persist(*core));
       ControlAckMessage ack;
       ack.detail = "claim recorded as worker self report evidence";
       return reply(connection_id, MessageType::ControlAck, ack);
@@ -1019,26 +1158,50 @@ WorkerSessionAuthority FoundryCoordinator::Impl::worker_authority_of(
   return authority;
 }
 
-ControllerOperationAuthority FoundryCoordinator::Impl::controller_authority(
-    const ControllerSessionAuthority& session) const {
-  // The session is a controller of the foundry until the durable state names
-  // one of its own. The parameters of the operation are supplied by the request
-  // itself, and the core re-validates every generation it is given.
-  ControllerOperationAuthority authority;
-  authority.session.coordinator_epoch = core->epoch();
-  authority.session.run = core->run();
-  authority.session.controller =
-      session.controller.valid() ? session.controller : controller;
-  authority.session.session = session.session;
-  authority.session.session_generation = session.session_generation;
-  return authority;
+Status FoundryCoordinator::Impl::check_controller(
+    const std::uint64_t connection_id, const ControllerSessionAuthority& session) const {
+  AF_TRY(check_coordinator_epoch(session.coordinator_epoch, core->epoch()));
+  AF_TRY(check_run(session.run, core->run()));
+  const std::lock_guard<std::mutex> guard(registry_mutex);
+  const auto found_entry = registry.find(connection_id);
+  if (found_entry == registry.end() || !found_entry->second.controller_session.valid()) {
+    return Status(ErrorCode::NotConnected, "this connection established no controller session");
+  }
+  return check_session(session.session, found_entry->second.controller_session);
 }
-
+Status FoundryCoordinator::Impl::check_worker_session(
+    const std::uint64_t connection_id, const WorkerSessionAuthority& named) const {
+  {
+    const std::lock_guard<std::mutex> guard(registry_mutex);
+    const auto found_entry = registry.find(connection_id);
+    if (found_entry != registry.end() && found_entry->second.has_session &&
+        found_entry->second.session.session == named.session) {
+      return Status();
+    }
+  }
+  const Result<WorkerRecord> worker = core->worker(named.worker);
+  if (worker.ok() && worker.value().session == named.session) {
+    return Status(ErrorCode::StaleSession,
+                  "the message names the session of another connection");
+  }
+  return Status();
+}
 Result<PopulationRecord> FoundryCoordinator::Impl::named_population(
     const ControllerOperationAuthority& authority) {
   PopulationId population = authority.population;
   if (population.valid()) {
-    return core->population(population);
+    PopulationRecord record;
+    AF_TRY_ASSIGN(record, core->population(population));
+    // The request also says which task and policy its sender believes in.
+    if (authority.task.valid()) {
+      AF_TRY(check_identity(authority.task, record.task, "task"));
+      AF_TRY(check_task_generation(authority.task_generation, record.task_generation));
+    }
+    if (authority.policy.valid()) {
+      AF_TRY(check_identity(authority.policy, record.policy, "policy"));
+      AF_TRY(check_policy_generation(authority.policy_generation, record.policy_generation));
+    }
+    return record;
   }
   // The request did not bind a population. Exactly one live population is an
   // unambiguous target; anything else has to be named explicitly, because
@@ -1139,9 +1302,36 @@ void FoundryCoordinator::Impl::pump_loop() {
     if (core == nullptr) {
       continue;
     }
+    {
+      const std::unique_lock<std::recursive_mutex> durability(durability_mutex);
+      if (snapshot_pending) {
+        (void)persist(*core);
+      }
+    }
     start_evaluations();
     dispatch_ready_workers();
   }
+}
+
+bool FoundryCoordinator::Impl::may_evaluate(const FoundryCore& core_state,
+                                            const PopulationId population) {
+  const Result<PopulationRecord> record = core_state.population(population);
+  if (!record.ok()) {
+    return false;
+  }
+  const Result<FoundryPolicy> policy = core_state.policy(record.value().policy);
+  const Result<TaskSpec> task = core_state.task(record.value().task);
+  if (!policy.ok() || !task.ok()) {
+    return false;
+  }
+  const std::size_t limit = std::min(policy.value().budgets.max_evaluation_concurrency,
+                                     task.value().budgets.max_evaluation_concurrency);
+  const std::lock_guard<std::mutex> guard(scheduling_mutex);
+  std::size_t running = 0;
+  for (const auto& entry : scheduled) {
+    running += entry.second == population ? 1u : 0u;
+  }
+  return running < limit;
 }
 
 void FoundryCoordinator::Impl::start_evaluations() {
@@ -1168,6 +1358,10 @@ void FoundryCoordinator::Impl::start_evaluations() {
         continue;
       }
     }
+    const Result<CandidateRecord> waiting = core_state->candidate(candidate);
+    if (!waiting.ok() || !may_evaluate(*core_state, waiting.value().population)) {
+      continue;
+    }
     const Status begun = core_state->begin_evaluation(candidate);
     if (!begun.ok()) {
       // The candidate is no longer in a state that awaits evaluation: the
@@ -1176,7 +1370,7 @@ void FoundryCoordinator::Impl::start_evaluations() {
     }
     {
       const std::lock_guard<std::mutex> guard(scheduling_mutex);
-      if (!scheduled.insert(candidate).second) {
+      if (!scheduled.emplace(candidate, waiting.value().population).second) {
         continue;
       }
     }
@@ -1203,7 +1397,7 @@ void FoundryCoordinator::Impl::dispatch_ready_workers() {
   // any core call or socket work.
   struct LiveWorker {
     std::uint64_t connection;
-    WorkerId worker;
+    WorkerSessionAuthority session;
   };
   std::vector<LiveWorker> sessions;
   {
@@ -1217,51 +1411,60 @@ void FoundryCoordinator::Impl::dispatch_ready_workers() {
       }
       LiveWorker found;
       found.connection = entry.first;
-      found.worker = entry.second.session.worker;
+      found.session = entry.second.session;
       sessions.push_back(found);
     }
   }
+  {
+    // An assignment whose attempt ended meanwhile is not sent any more.
+    const std::unique_lock<std::recursive_mutex> durability(durability_mutex);
+    for (auto entry = unsent.begin(); entry != unsent.end();) {
+      const Result<AttemptRecord> attempt = core->attempt(entry->first);
+      entry = attempt.ok() && attempt.value().state == AttemptState::Dispatched
+                  ? std::next(entry)
+                  : unsent.erase(entry);
+    }
+  }
   for (const LiveWorker& entry : sessions) {
-    if (core == nullptr) {
-      return;
-    }
-    const Result<WorkerRecord> worker = core->worker(entry.worker);
-    if (!worker.ok()) {
-      continue;
-    }
-    begin_dispatch(entry.connection, worker.value(), *core);
+    begin_dispatch(entry.connection, entry.session, *core);
   }
 }
-
 void FoundryCoordinator::Impl::begin_dispatch(const std::uint64_t connection_id,
-                                              const WorkerRecord& worker,
+                                              const WorkerSessionAuthority& bound,
                                               FoundryCore& core_state) {
+  // Authorize, persist, confirm, persist and send as one indivisible step with
+  // respect to readers: the attempt -- and the candidate slot authorize_attempt
+  // creates with it -- must not be observable, and the assignment must not leave
+  // this process, until the snapshot that records the attempt is on disk.
+  const std::unique_lock<std::recursive_mutex> durability(durability_mutex);
+  const Result<WorkerRecord> current = core_state.worker(bound.worker);
+  if (!current.ok()) {
+    return;
+  }
+  const WorkerRecord& worker = current.value();
+  if (worker.boot != bound.boot || worker.session != bound.session) {
+    // This connection belongs to an incarnation that was replaced. The work of
+    // its successor does not go here.
+    return;
+  }
   const bool resume = worker.state == WorkerState::Busy && worker.active_attempt.valid();
   if (worker.state != WorkerState::Ready && !resume) {
     // A worker that is Draining, Offline or awaiting revalidation is not a
     // dispatch target, and the core would refuse it anyway.
     return;
   }
-  // Authorize, persist, confirm and send as one indivisible step with respect
-  // to readers: the attempt -- and the candidate slot authorize_attempt creates
-  // with it -- must not be observable, and the assignment must not leave this
-  // process, until the snapshot that records the attempt is on disk.
-  const std::unique_lock<std::recursive_mutex> durability(durability_mutex);
-  // The live session is rebuilt from the durable worker record, exactly as
-  // every other authority this file hands to the core is, so a connection whose
-  // session has since been revalidated cannot dispatch on a stale one.
   const WorkerSessionAuthority session = worker_authority_of(worker);
   // authorize_attempt creates the attempt durably in Authorized state and
   // reserves its budgets. Unavailable and NotReady are ordinary answers - no
   // population is running, no slot is free - and the next tick tries again.
   AttemptRecord attempt;
   if (resume) {
-    // An attempt is Authorized outside this function only when the snapshot
-    // that records it could not be written. It is still unsent, its worker is
+    // An attempt is Authorized outside this function, or Dispatched and unsent,
+    // only when the snapshot that records it could not be written. Its worker is
     // Busy and nothing else would ever move it, so its dispatch is finished
-    // here: persist, confirm, send.
+    // here.
     const Result<AttemptRecord> open = core_state.attempt(worker.active_attempt);
-    if (!open.ok() || open.value().state != AttemptState::Authorized) {
+    if (!open.ok()) {
       return;
     }
     attempt = open.value();
@@ -1272,14 +1475,8 @@ void FoundryCoordinator::Impl::begin_dispatch(const std::uint64_t connection_id,
     }
     attempt = pending.value().attempt;
   }
-  bool sent = false;
-  {
-    // mutate -> persist -> notify. The Authorized attempt is on disk BEFORE the
-    // assignment is confirmed as dispatched and BEFORE any frame leaves this
-    // process, so a coordinator that dies here leaves an attempt a recovery can
-    // explain instead of authority a worker is already acting on.
-    const Status saved = persist(core_state);
-    if (!saved.ok()) {
+  if (attempt.state == AttemptState::Authorized) {
+    if (!persist(core_state).ok()) {
       // The attempt stays Authorized and unsent: the next tick finishes this
       // dispatch rather than inventing one.
       return;
@@ -1287,28 +1484,41 @@ void FoundryCoordinator::Impl::begin_dispatch(const std::uint64_t connection_id,
     const Result<AttemptPackage> package =
         core_state.confirm_dispatch(session, attempt.id, attempt.generation);
     if (!package.ok()) {
+      // It can never be dispatched, so the worker is given back.
+      (void)core_state.abandon_dispatch(session, attempt.id, package.status().message());
+      (void)persist(core_state);
       return;
     }
-    AssignAttemptMessage assignment;
-    assignment.session = session;
-    assignment.package = package.value();
-    std::string payload;
-    // The frame is encoded here and handed to the connection's own writer
-    // thread, so this thread holds no lock and performs no socket I/O while the
-    // package is built.
-    const Result<std::string> encoded = encode_payload(assignment);
-    if (encoded.ok()) {
-      payload = encoded.value();
-    }
-    if (!payload.empty()) {
-      sent = send_frame(connection_id, MessageType::AssignAttempt, std::move(payload)).ok();
-    }
+    unsent.emplace(attempt.id, package.value());
   }
-  // When the frame could not be queued the assignment stays durably Dispatched
-  // and nothing else is done here. That is the ambiguous case the ordering rule
-  // exists for: a worker that reconnects and reports an outcome is believed, and
-  // one that never does leaves an attempt a recovery reads as OutcomeUnknown
-  // rather than as work that never happened.
+  const auto ready = unsent.find(attempt.id);
+  if (ready == unsent.end()) {
+    // Sent already: the worker is simply busy.
+    return;
+  }
+  // mutate -> persist -> notify. The Dispatched attempt is on disk BEFORE any
+  // frame leaves this process. A coordinator that dies after this line leaves an
+  // ambiguous attempt, one that dies before it leaves an attempt that provably
+  // never reached a worker.
+  if (!persist(core_state).ok()) {
+    return;
+  }
+  AssignAttemptMessage assignment;
+  assignment.session = session;
+  assignment.package = std::move(ready->second);
+  unsent.erase(ready);
+  // The frame is encoded here and handed to the connection's own writer thread,
+  // so this thread performs no socket I/O.
+  const Status sent = reply(connection_id, MessageType::AssignAttempt, assignment);
+  if (!sent.ok() && sent.code() != ErrorCode::ConnectionClosed &&
+      sent.code() != ErrorCode::NotConnected) {
+    // The assignment itself cannot be sent, today or ever.
+    (void)core_state.cancel_attempt(
+        attempt.id, "the assignment cannot be sent: " + sent.message());
+    (void)persist(core_state);
+  }
+  // When the connection is gone the assignment stays durably Dispatched and
+  // nothing else is done here. The disconnect records it as OutcomeUnknown.
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,7 +1541,11 @@ EvaluationRecord FoundryCoordinator::Impl::evaluate_requirement(
   record.task = task.id;
   record.task_generation = task.generation;
   record.population = candidate.population;
-  record.population_generation = candidate.population_generation;
+  // The core accepts evidence under the current population generation. The one
+  // the candidate was created under is older as soon as the population moved.
+  const Result<PopulationRecord> population = core_state.population(candidate.population);
+  record.population_generation =
+      population.ok() ? population.value().generation : candidate.population_generation;
   record.evaluator = evaluator_identity(requirement.evaluator_key, core_state.config().id_salt);
   record.evaluator_key = requirement.evaluator_key;
   record.requirement_class = requirement.requirement_class;
@@ -1387,6 +1601,23 @@ EvaluationRecord FoundryCoordinator::Impl::evaluate_requirement(
     record.diagnostics =
         std::string("evaluator '") + requirement.evaluator_key + "' raised an unknown exception";
   }
+  if (record.diagnostics.size() > kMaxDiagnosticsLength) {
+    record.diagnostics.resize(kMaxDiagnosticsLength);
+  }
+  // A result the core would refuse would be produced again on every tick. It is
+  // recorded as what it is, a failure of the evaluator.
+  EvaluationRecord probe = record;
+  probe.id = StrongId<EvaluationIdTag>::from_raw(
+      (static_cast<std::uint64_t>(IdKind::Evaluation) << detail::kIdKindShift) | 1u);
+  probe.generation = EvaluationGeneration::first();
+  if (const Status valid = validate_evaluation_record(probe); !valid.ok()) {
+    record.outcome = EvaluationOutcome::Error;
+    record.has_score = false;
+    record.score = 0.0;
+    record.evidence_digest.clear();
+    record.diagnostics = "the evaluator returned a result that is not valid: " +
+                         valid.message().substr(0, 1024);
+  }
   return record;
 }
 
@@ -1418,7 +1649,17 @@ void FoundryCoordinator::Impl::pool_loop() {
       job = std::move(jobs.front());
       jobs.pop_front();
     }
-    run_evaluation(job);
+    try {
+      run_evaluation(job);
+    } catch (const std::exception& error) {
+      // The candidate is still awaiting evaluation, so the pump schedules it
+      // again once it is no longer marked as running.
+      std::printf("af_coordinator: the evaluation of candidate %s failed: %s\n",
+                  job.candidate.to_string().c_str(), error.what());
+      std::fflush(stdout);
+      const std::lock_guard<std::mutex> guard(scheduling_mutex);
+      scheduled.erase(job.candidate);
+    }
   }
 }
 
@@ -1456,12 +1697,16 @@ void FoundryCoordinator::Impl::run_evaluation(const EvaluationJob& job) {
   // directory it may use and reports UNSUPPORTED when it cannot use it.
   std::filesystem::path scratch;
   const std::uint64_t index = scratch_counter.fetch_add(1);
-  const Result<std::filesystem::path> created = make_unique_directory(
-      core_state.config().workspace_root / "scratch", "candidate-" + std::to_string(index));
+  const std::filesystem::path scratch_root = core_state.config().workspace_root / "scratch";
+  std::error_code ignored;
+  std::filesystem::create_directories(scratch_root, ignored);
+  const Result<std::filesystem::path> created =
+      make_unique_directory(scratch_root, "candidate-" + std::to_string(index));
   if (created.ok()) {
     scratch = created.value();
   }
 
+  mutate_stats([](CoordinatorStatistics& stats) { stats.evaluations_started += 1; });
   for (const EvaluationRequirement& requirement : pending.value()) {
     EvaluationRecord record = evaluate_requirement(core_state, job, candidate.value(), task.value(),
                                                    requirement, scratch);
@@ -1514,6 +1759,64 @@ void FoundryCoordinator::Impl::run_evaluation(const EvaluationJob& job) {
 #include "coordinator_control_plane.hpp"
 
 namespace autonomous_foundry {
+// ---------------------------------------------------------------------------
+// Impl: stopping
+// ---------------------------------------------------------------------------
+void FoundryCoordinator::Impl::stop_threads() {
+  // 1. Stop accepting. Closing the listener is what ends accept().
+  if (listener) {
+    listener->close();
+  }
+  if (acceptor_thread.joinable()) {
+    acceptor_thread.join();
+  }
+  // 2. Stop the pump.
+  {
+    const std::lock_guard<std::mutex> guard(pump_mutex);
+    pump_stop = true;
+  }
+  wake_pump();
+  if (pump_thread.joinable()) {
+    pump_thread.join();
+  }
+  // 3. Drain the evaluation pool. Queued jobs are finished, not abandoned and
+  //    not cancelled: a job already promised to a candidate is work the durable
+  //    evidence depends on.
+  {
+    const std::lock_guard<std::mutex> guard(pool_mutex);
+    pool_stop = true;
+  }
+  pool_wake.notify_all();
+  for (std::thread& thread : pool_threads) {
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+  pool_threads.clear();
+}
+
+void FoundryCoordinator::Impl::close_connections() {
+  std::vector<std::pair<std::shared_ptr<Connection>, bool>> connections;
+  {
+    const std::lock_guard<std::mutex> guard(registry_mutex);
+    for (auto& entry : registry) {
+      connections.emplace_back(entry.second.connection, entry.second.is_worker);
+    }
+  }
+  for (auto& entry : connections) {
+    if (entry.second) {
+      (void)entry.first->send(MessageType::ShutdownCoordinator, std::string());
+    }
+    entry.first->finish(Status(ErrorCode::ConnectionClosed, "the coordinator is shutting down"));
+  }
+  // No lock is held here: a frame or a disconnect that is being handled takes
+  // the durability barrier and the registry lock itself.
+  for (auto& entry : connections) {
+    entry.first->join();
+  }
+  const std::lock_guard<std::mutex> guard(registry_mutex);
+  registry.clear();
+}
 
 // ---------------------------------------------------------------------------
 // Public surface
@@ -1552,16 +1855,29 @@ Status FoundryCoordinator::start() {
     impl_->pump_stop = false;
     impl_->pool_stop = false;
     impl_->shutdown_reason.clear();
-    std::lock_guard<std::mutex> pool_guard(impl_->pool_mutex);
     impl_->jobs.clear();
+    impl_->scheduled.clear();
+    impl_->artifacts.clear();
+    impl_->unsent.clear();
+    impl_->snapshot_pending = false;
+    shutting_down_.store(false, std::memory_order_release);
   }
   const auto abort_start = [this](const Status& status) -> Status {
-    {
-      const std::lock_guard<std::mutex> guard(impl_->lifecycle_mutex);
-      impl_->start_guard = false;
+    if (status.ok()) {
+      return status;
     }
+    // Whatever was started already is stopped again, and the port is free.
+    impl_->stop_threads();
+    impl_->close_connections();
+    impl_->listener.reset();
+    const std::lock_guard<std::mutex> guard(impl_->lifecycle_mutex);
+    impl_->start_guard = false;
     return status;
   };
+  // Shutdown removes the workspace root. State kept inside it would go with it.
+  if (const Status kept = check_kept_paths(impl_->config); !kept.ok()) {
+    return abort_start(kept);
+  }
 
   // 1. The socket subsystem has to exist before any socket does.
   AF_TRY(abort_start(SocketSubsystem::ensure_initialized()));
@@ -1579,10 +1895,16 @@ Status FoundryCoordinator::start() {
     epoch = CoordinatorEpoch::from_value(1);
     if (!foundry.valid()) {
       IdAllocator allocator(salt);
-      FoundryId minted;
-      AF_TRY_ASSIGN(minted, allocator.next<FoundryIdTag>());
-      foundry = minted;
+      const Result<FoundryId> minted = allocator.next<FoundryIdTag>();
+      if (!minted.ok()) {
+        return abort_start(minted.status());
+      }
+      foundry = minted.value();
     }
+    // A run that starts fresh does not continue with the core of a previous
+    // start of this object.
+    impl_->core = nullptr;
+    core_.reset();
   } else {
     Result<FoundrySnapshot> loaded = impl_->store->load();
     if (!loaded.ok()) {
@@ -1612,6 +1934,7 @@ Status FoundryCoordinator::start() {
     recovered_config.id_salt = salt;
     recovered_config.workspace_root = impl_->config.workspace_root;
     recovered_config.default_budgets = impl_->config.budgets;
+    impl_->core = nullptr;
     core_ = std::make_unique<FoundryCore>(std::move(recovered_config));
     impl_->core = core_.get();
     // recover() adopts the durable state under the advanced epoch, so every
@@ -1770,48 +2093,18 @@ Status FoundryCoordinator::shutdown(std::string reason) {
 
   Status outcome;
 
-  // 1. Stop accepting. Closing the listener is what unblocks a thread parked in
-  //    accept().
-  if (impl_->listener) {
-    impl_->listener->close();
-  }
-  if (impl_->acceptor_thread.joinable()) {
-    impl_->acceptor_thread.join();
-  }
-
-  // 2. Stop the pump.
-  {
-    const std::lock_guard<std::mutex> guard(impl_->pump_mutex);
-    impl_->pump_stop = true;
-  }
-  impl_->wake_pump();
-  if (impl_->pump_thread.joinable()) {
-    impl_->pump_thread.join();
-  }
-
-  // 3. Drain the evaluation pool. Queued jobs are finished, not abandoned and
-  //    not cancelled: a job already promised to a candidate is work the durable
-  //    evidence depends on.
-  {
-    const std::lock_guard<std::mutex> guard(impl_->pool_mutex);
-    impl_->pool_stop = true;
-  }
-  impl_->pool_wake.notify_all();
-  for (std::thread& thread : impl_->pool_threads) {
-    if (thread.joinable()) {
-      thread.join();
-    }
-  }
-  impl_->pool_threads.clear();
-
-  // 4. A final verified snapshot. save_and_verify proves the image reloads to an
+  // 1. Stop accepting, stop the pump and drain the evaluation pool.
+  impl_->stop_threads();
+  // 2. Close every connection. Workers are told with a Shutdown frame, and what
+  //    is queued, for example the acknowledgement of the shutdown itself, is
+  //    delivered first. A disconnect changes state, so this comes before the
+  //    final snapshot.
+  impl_->close_connections();
+  // 3. A final verified snapshot. save_and_verify proves the image reloads to an
   //    equal state instead of assuming it does.
   if (core_) {
-    // Connections are still open here, so a frame or a disconnect can be
-    // changing and persisting state on its own thread. The final write and the
-    // reload that verifies it take the same barrier as every other writer;
-    // without it the verification can read the file while another snapshot is
-    // replacing it.
+    // The final write and the reload that verifies it take the same barrier as
+    // every other writer, because persist() can still be called from outside.
     const std::unique_lock<std::recursive_mutex> durability(impl_->durability_mutex);
     const Status saved = impl_->persist_final(*core_);
     if (!saved.ok()) {
@@ -1819,36 +2112,13 @@ Status FoundryCoordinator::shutdown(std::string reason) {
     }
   }
 
-  // 5. The workspace root goes away with the runtime.
+  // 4. The workspace root goes away with the runtime.
   if (!impl_->config.workspace_root.empty()) {
     const Status removed = remove_tree_bounded(impl_->config.workspace_root);
     if (!removed.ok() && outcome.ok()) {
       outcome = removed.with_context("removing the workspace root");
     }
   }
-
-  // 6. Ask every connection to stop, outside the registry lock. Workers are told
-  //    with a Shutdown frame; the close request follows it and each connection is
-  //    then destroyed on this thread, which joins its own reader and writer.
-  std::vector<std::pair<std::shared_ptr<Connection>, bool>> connections;
-  {
-    const std::lock_guard<std::mutex> guard(impl_->registry_mutex);
-    for (auto& entry : impl_->registry) {
-      connections.emplace_back(entry.second.connection, entry.second.is_worker);
-    }
-  }
-  for (auto& entry : connections) {
-    if (entry.second) {
-      (void)entry.first->send(MessageType::ShutdownCoordinator, std::string());
-    }
-    entry.first->request_close(
-        Status(ErrorCode::ConnectionClosed, "the coordinator is shutting down"));
-  }
-  {
-    const std::lock_guard<std::mutex> guard(impl_->registry_mutex);
-    impl_->registry.clear();
-  }
-
   {
     const std::lock_guard<std::mutex> guard(impl_->lifecycle_mutex);
     impl_->started = false;
@@ -1863,7 +2133,15 @@ Status FoundryCoordinator::persist() {
   if (!impl_ || !core_) {
     return Status(ErrorCode::Internal, "the coordinator has no state to persist");
   }
+  const std::unique_lock<std::recursive_mutex> durability(impl_->durability_mutex);
   return impl_->persist(*core_);
+}
+CoordinatorStatistics FoundryCoordinator::statistics() const {
+  if (!impl_) {
+    return CoordinatorStatistics();
+  }
+  const std::lock_guard<std::mutex> guard(impl_->stats_mutex);
+  return impl_->statistics;
 }
 
 CoordinatorEpoch FoundryCoordinator::epoch() const {

@@ -45,6 +45,21 @@ Result<WorkerSessionAuthority> FoundryCore::register_worker(
 
   WorkerRecord* record = impl_->worker_locked(request.worker);
   bool revalidation_required = false;
+  if (record != nullptr && record->boot != request.boot) {
+    // An incarnation that was replaced never comes back: it would displace the
+    // one that replaced it.
+    bool retired = impl_->retired_boots_.count({request.worker.raw(), request.boot.raw()}) != 0;
+    for (const auto& entry : impl_->attempts_) {
+      retired = retired || (entry.second.worker == request.worker &&
+                            entry.second.worker_boot == request.boot);
+    }
+    if (retired) {
+      impl_->statistics_.stale_authority_rejections += 1;
+      return Status(ErrorCode::StaleWorkerBoot,
+                    "this incarnation of worker " + request.worker.to_string() +
+                        " was replaced by a newer one");
+    }
+  }
   if (record == nullptr) {
     WorkerRecord created;
     created.id = request.worker;
@@ -55,8 +70,14 @@ Result<WorkerSessionAuthority> FoundryCore::register_worker(
   } else if (record->boot == request.boot) {
     // The same incarnation reconnecting. A duplicate connection is refused
     // rather than allowed to take over a live incarnation's session.
+    if (record->state == WorkerState::Rejected) {
+      impl_->statistics_.stale_authority_rejections += 1;
+      return Status(ErrorCode::AuthorityWithdrawn,
+                    "worker " + request.worker.to_string() + " was rejected");
+    }
     if (record->state == WorkerState::Ready || record->state == WorkerState::Busy ||
-        record->state == WorkerState::Registered) {
+        record->state == WorkerState::Registered ||
+        record->state == WorkerState::RevalidationRequired) {
       impl_->statistics_.duplicate_rejections += 1;
       return Status(ErrorCode::AlreadyExists,
                     "worker " + request.worker.to_string() +
@@ -68,31 +89,16 @@ Result<WorkerSessionAuthority> FoundryCore::register_worker(
     // incarnation held is gone, and an in-flight attempt becomes ambiguous
     // rather than being invented as a success or a failure.
     for (auto& entry : impl_->attempts_) {
-      AttemptRecord& attempt = entry.second;
-      if (attempt.worker != request.worker || attempt_state_is_terminal(attempt.state)) {
-        continue;
-      }
-      // A result that was already published and committed is not in flight: its
-      // outcome is known, and evaluation completes it without the worker.
-      if (attempt.state == AttemptState::Published || attempt.state == AttemptState::Evaluating) {
-        continue;
-      }
-      impl_->release_attempt_reservations_locked(attempt);
-      AF_TRY(impl_->set_attempt_state_locked(
-          attempt, AttemptState::OutcomeUnknown,
-          "worker incarnation replaced while the assignment was in flight"));
-      impl_->statistics_.attempts_outcome_unknown += 1;
-      CandidateRecord* candidate = impl_->candidate_locked(attempt.candidate);
-      if (candidate != nullptr && (candidate->state == CandidateState::Producing ||
-                                   candidate->state == CandidateState::Registered)) {
-        AF_TRY(impl_->set_candidate_state_locked(
-            *candidate, CandidateState::Registered,
-            "worker incarnation replaced; the candidate slot may be retried"));
+      if (entry.second.worker == request.worker) {
+        AF_TRY(impl_->end_lost_attempt_locked(
+            entry.second, "worker incarnation replaced while the assignment was in flight"));
       }
     }
+    impl_->retired_boots_.insert({request.worker.raw(), record->boot.raw()});
     record->boot = request.boot;
     record->registered_epoch = impl_->epoch_;
     record->active_attempt = AttemptId();
+    record->active_attempt_generation = AttemptGeneration();
     record->active_assignment = AssignmentId();
   }
   if (record == nullptr) {
@@ -182,7 +188,7 @@ Result<WorkerSessionAuthority> FoundryCore::revalidate_worker(const WorkerSessio
   record->registered_epoch = impl_->epoch_;
   record->state = WorkerState::Registered;
   record->state_epoch = impl_->epoch_;
-  record->last_diagnostic = "revalidated: " + detail;
+  record->last_diagnostic = bounded_detail("revalidated: " + detail);
 
   WorkerSessionAuthority authority;
   authority.coordinator_epoch = impl_->epoch_;
@@ -204,41 +210,21 @@ Status FoundryCore::worker_disconnected(const WorkerSessionAuthority& session,
     return Status(ErrorCode::UnknownWorkerIncarnation, "worker record disappeared");
   }
 
+  // The worker is gone. Whether work in flight completed is unknowable from
+  // here, so the attempt is recorded as ambiguous rather than as a success or a
+  // failure. Replay is explicit: only a fresh attempt identity may be
+  // authorized for this slot.
   for (auto& entry : impl_->attempts_) {
-    AttemptRecord& attempt = entry.second;
-    if (attempt.worker != session.worker || attempt.worker_boot != session.boot) {
-      continue;
-    }
-    if (attempt_state_is_terminal(attempt.state)) {
-      continue;
-    }
-    // A result that was already published and committed is not in flight: its
-    // outcome is known, and evaluation completes it without the worker.
-    if (attempt.state == AttemptState::Published || attempt.state == AttemptState::Evaluating) {
-      continue;
-    }
-    // The worker is gone. Whether the work completed is unknowable from here,
-    // so the attempt is recorded as ambiguous rather than as a success or a
-    // failure. Replay is explicit: only a fresh attempt identity may be
-    // authorized for this slot.
-    impl_->release_attempt_reservations_locked(attempt);
-    AF_TRY(impl_->set_attempt_state_locked(attempt, AttemptState::OutcomeUnknown, reason));
-    impl_->statistics_.attempts_outcome_unknown += 1;
-    CandidateRecord* candidate = impl_->candidate_locked(attempt.candidate);
-    if (candidate != nullptr && (candidate->state == CandidateState::Producing ||
-                                 candidate->state == CandidateState::Registered)) {
-      AF_TRY(impl_->set_candidate_state_locked(
-          *candidate, CandidateState::Registered,
-          "producing worker disconnected with an undetermined outcome; slot is retryable"));
+    if (entry.second.worker == session.worker && entry.second.worker_boot == session.boot) {
+      AF_TRY(impl_->end_lost_attempt_locked(entry.second, reason));
     }
   }
-
   record->state = WorkerState::Offline;
   record->state_epoch = impl_->epoch_;
   record->active_attempt = AttemptId();
   record->active_attempt_generation = AttemptGeneration();
   record->active_assignment = AssignmentId();
-  record->last_diagnostic = std::move(reason);
+  record->last_diagnostic = bounded_detail(std::move(reason));
   impl_->touch();
   return Status();
 }
@@ -254,9 +240,15 @@ Status FoundryCore::reject_worker_session(const WorkerSessionAuthority& session,
     return Status(ErrorCode::StaleWorkerBoot,
                   "refusing to reject a worker under a different boot identity");
   }
+  // A rejected worker has no authority left to finish what it holds.
+  for (auto& entry : impl_->attempts_) {
+    if (entry.second.worker == session.worker && entry.second.worker_boot == session.boot) {
+      AF_TRY(impl_->end_lost_attempt_locked(entry.second, "worker rejected: " + reason));
+    }
+  }
   record->state = WorkerState::Rejected;
   record->state_epoch = impl_->epoch_;
-  record->last_diagnostic = std::move(reason);
+  record->last_diagnostic = bounded_detail(std::move(reason));
   impl_->touch();
   return Status();
 }
@@ -292,11 +284,16 @@ Result<PendingDispatch> FoundryCore::authorize_attempt(const WorkerSessionAuthor
         impl_->active_attempts_for_locked(population_id) >= population->worker_budget) {
       continue;
     }
-    BudgetLedger* ledger = impl_->ledger_locked(population_id);
-    if (ledger == nullptr) {
+    if (impl_->task_was_revised_locked(*population)) {
+      // Nothing produced for the old task generation could be accepted.
       continue;
     }
-
+    BudgetLedger* ledger = impl_->ledger_locked(population_id);
+    if (ledger == nullptr || !ledger->has_capacity(BudgetKind::CandidateAttempts) ||
+        !ledger->has_capacity(BudgetKind::WorkerAssignments) ||
+        !ledger->has_capacity(BudgetKind::ActiveAttempts)) {
+      continue;
+    }
     CandidateId slot;
     for (const CandidateId candidate_id : impl_->ordered_candidates_locked(population_id)) {
       const CandidateRecord* probe = impl_->candidate_locked(candidate_id);
@@ -307,7 +304,9 @@ Result<PendingDispatch> FoundryCore::authorize_attempt(const WorkerSessionAuthor
           probe->state != CandidateState::Producing) {
         continue;
       }
-      if (probe->attempt_count >= kMaxAttemptsPerCandidate) {
+      // A slot that cannot be attempted now must not hide the ones after it.
+      if (probe->attempt_count >= kMaxAttemptsPerCandidate ||
+          (probe->attempt_count > 0 && !ledger->has_capacity(BudgetKind::Retries))) {
         continue;
       }
       bool has_open_attempt = false;
@@ -329,10 +328,7 @@ Result<PendingDispatch> FoundryCore::authorize_attempt(const WorkerSessionAuthor
       if (population->candidates.size() >= population->candidate_budget) {
         continue;
       }
-      if (!ledger->has_capacity(BudgetKind::Candidates) ||
-          !ledger->has_capacity(BudgetKind::CandidateAttempts) ||
-          !ledger->has_capacity(BudgetKind::WorkerAssignments) ||
-          !ledger->has_capacity(BudgetKind::ActiveAttempts)) {
+      if (!ledger->has_capacity(BudgetKind::Candidates)) {
         continue;
       }
       AF_TRY(ledger->reserve(BudgetKind::Candidates));
@@ -509,6 +505,7 @@ Result<AttemptPackage> FoundryCore::confirm_dispatch(const WorkerSessionAuthorit
   if (population == nullptr || task == nullptr) {
     return Status(ErrorCode::UnknownIdentity, "attempt references a missing population or task");
   }
+  AF_TRY(check_task_generation(record->task_generation, task->generation));
 
   AF_TRY(impl_->set_attempt_state_locked(*record, AttemptState::Dispatched,
                                          "assignment frame durably recorded as sent"));
@@ -557,11 +554,8 @@ Status FoundryCore::abandon_dispatch(const WorkerSessionAuthority& session, Atte
     AF_TRY(impl_->set_candidate_state_locked(*candidate, CandidateState::Registered, reason));
   }
   WorkerRecord* worker = impl_->worker_locked(record->worker);
-  if (worker != nullptr && worker->active_attempt == attempt) {
-    worker->state = WorkerState::Ready;
-    worker->state_epoch = impl_->epoch_;
-    worker->active_attempt = AttemptId();
-    worker->active_assignment = AssignmentId();
+  if (worker != nullptr) {
+    impl_->free_worker_locked(*worker, attempt);
   }
   return Status();
 }
@@ -688,7 +682,8 @@ Result<PublicationOutcome> FoundryCore::publish_candidate(
   BudgetLedger* ledger = impl_->ledger_locked(population->id);
   if (ledger != nullptr) {
     if (attempt->holds_reservation) {
-      (void)ledger->consume(BudgetKind::ActiveAttempts);
+      // The attempt is no longer in flight, so its place is free again.
+      (void)ledger->release(BudgetKind::ActiveAttempts);
       attempt->holds_reservation = false;
     }
     (void)ledger->consume(BudgetKind::CandidateAttempts);
@@ -696,6 +691,7 @@ Result<PublicationOutcome> FoundryCore::publish_candidate(
     if (attempt->retry_index > 0) {
       (void)ledger->consume(BudgetKind::Retries);
     }
+    AF_TRY(impl_->fail_exhausted_slots_locked(population->id));
   }
 
   WorkerRecord* worker = impl_->worker_locked(authority.session.worker);
@@ -736,6 +732,11 @@ Status FoundryCore::report_attempt_failure(const WorkerOperationAuthority& autho
                   "attempt is already terminal in state " +
                       std::string(attempt_state_name(attempt->state)));
   }
+  if (attempt->state == AttemptState::Published || attempt->state == AttemptState::Evaluating) {
+    impl_->statistics_.duplicate_rejections += 1;
+    return Status(ErrorCode::DuplicateResult,
+                  "attempt " + attempt->id.to_string() + " already published its result");
+  }
   impl_->release_attempt_reservations_locked(*attempt);
   AF_TRY(impl_->set_attempt_state_locked(*attempt, AttemptState::Failed, reason));
   impl_->statistics_.attempts_failed += 1;
@@ -743,14 +744,9 @@ Status FoundryCore::report_attempt_failure(const WorkerOperationAuthority& autho
   CandidateRecord* candidate = impl_->candidate_locked(attempt->candidate);
   if (candidate != nullptr && (candidate->state == CandidateState::Producing ||
                                candidate->state == CandidateState::Registered)) {
-    const BudgetLedger* ledger = impl_->ledger_locked(attempt->population);
-    const std::uint32_t retries_left =
-        ledger == nullptr ? 0u : ledger->remaining(BudgetKind::Retries);
-    const bool retryable = candidate->attempt_count < kMaxAttemptsPerCandidate && retries_left > 0;
-    AF_TRY(impl_->set_candidate_state_locked(
-        *candidate, retryable ? CandidateState::Registered : CandidateState::ProductionFailed,
-        retryable ? "attempt failed; the candidate slot remains retryable" : reason));
+    AF_TRY(impl_->return_slot_locked(*candidate, reason));
   }
+  AF_TRY(impl_->fail_exhausted_slots_locked(attempt->population));
 
   WorkerRecord* worker = impl_->worker_locked(authority.session.worker);
   if (worker != nullptr) {
@@ -759,7 +755,7 @@ Status FoundryCore::report_attempt_failure(const WorkerOperationAuthority& autho
     worker->active_attempt = AttemptId();
     worker->active_assignment = AssignmentId();
     worker->assignments_failed += 1;
-    worker->last_diagnostic = reason;
+    worker->last_diagnostic = bounded_detail(reason);
   }
   return Status();
 }
@@ -786,6 +782,17 @@ Status FoundryCore::begin_evaluation(CandidateId id) {
     return Status(ErrorCode::UnknownIdentity, "candidate population does not exist");
   }
   AF_TRY(impl_->require_live_population_authority_locked(*population, "begin an evaluation"));
+  if (impl_->task_was_revised_locked(*population)) {
+    return Status(ErrorCode::StaleTaskGeneration,
+                  "the task was revised, so evidence for candidate " + id.to_string() +
+                      " could not be accepted");
+  }
+  if (const BudgetLedger* ledger = impl_->ledger_locked(population->id);
+      ledger != nullptr && !ledger->has_capacity(BudgetKind::EvaluationAttempts)) {
+    return Status(ErrorCode::BudgetExhausted,
+                  "population " + population->id.to_string() +
+                      " has spent its evaluation attempts");
+  }
   AF_TRY(impl_->set_candidate_state_locked(*candidate, CandidateState::Evaluating,
                                            "evaluation started"));
   for (auto& entry : impl_->attempts_) {
@@ -826,6 +833,12 @@ Status FoundryCore::record_evaluation(EvaluationRecord record) {
                   "candidate " + candidate->id.to_string() + " is " +
                       std::string(candidate_state_name(candidate->state)) +
                       " and cannot accept new evidence");
+  }
+  if (candidate->state == CandidateState::Registered ||
+      candidate->state == CandidateState::Producing) {
+    return Status(ErrorCode::IllegalStateTransition,
+                  "candidate " + candidate->id.to_string() +
+                      " has no published output, so there is nothing evidence could be about");
   }
   const PopulationRecord* population = impl_->population_locked(record.population);
   if (population == nullptr || population->id != candidate->population) {
@@ -872,10 +885,12 @@ Status FoundryCore::record_evaluation(EvaluationRecord record) {
     }
   }
 
-  if (!record.id.valid()) {
+  while (!record.id.valid()) {
     EvaluationId allocated;
     AF_TRY_ASSIGN(allocated, impl_->ids_.next<EvaluationIdTag>());
-    record.id = allocated;
+    if (impl_->evaluations_.find(allocated) == impl_->evaluations_.end()) {
+      record.id = allocated;
+    }
   }
   if (!record.generation.valid()) {
     record.generation = EvaluationGeneration::first();
@@ -883,13 +898,25 @@ Status FoundryCore::record_evaluation(EvaluationRecord record) {
   record.population = population->id;
   record.population_generation = population->generation;
   record.task = population->task;
-  record.decided_epoch = impl_->epoch_;
-  if (!record.complete) {
-    record.complete = true;
-  }
+  // An evaluator that never reported a terminal state leaves an incomplete
+  // record. It is kept as that, and it satisfies nothing.
+  record.decided_epoch = record.complete ? impl_->epoch_ : CoordinatorEpoch();
   AF_TRY(validate_evaluation_record(record));
-
-  impl_->evaluations_.emplace(record.id, record);
+  const auto recorded = impl_->evaluations_.find(record.id);
+  if (recorded != impl_->evaluations_.end() &&
+      (recorded->second.complete || recorded->second.candidate != record.candidate ||
+       recorded->second.candidate_generation != record.candidate_generation ||
+       recorded->second.evaluator_key != record.evaluator_key)) {
+    impl_->statistics_.duplicate_rejections += 1;
+    return Status(ErrorCode::DuplicateIdentity,
+                  "evaluation " + record.id.to_string() + " is already recorded");
+  }
+  // A worker's claim about itself is not an evaluation the budget pays for.
+  if (BudgetLedger* ledger = impl_->ledger_locked(population->id);
+      ledger != nullptr && record.complete && evaluator_kind_is_authoritative(record.kind)) {
+    AF_TRY(ledger->consume_direct(BudgetKind::EvaluationAttempts));
+  }
+  impl_->evaluations_[record.id] = record;
   impl_->statistics_.evaluations_recorded += 1;
   impl_->settle_candidate_locked(*candidate);
   impl_->touch();
@@ -924,6 +951,12 @@ std::vector<CandidateId> FoundryCore::candidates_awaiting_evaluation() const {
       continue;
     }
     if (population->state == PopulationState::RevalidationRequired) {
+      continue;
+    }
+    const BudgetLedger* ledger = impl_->ledger_locked(population_id);
+    if (impl_->task_was_revised_locked(*population) ||
+        (ledger != nullptr && !ledger->has_capacity(BudgetKind::EvaluationAttempts))) {
+      // The result could not be recorded, so there is nothing to evaluate for.
       continue;
     }
     for (const CandidateId candidate_id : impl_->ordered_candidates_locked(population_id)) {
@@ -994,14 +1027,16 @@ Status FoundryCore::cancel_attempt(AttemptId id, std::string reason) {
     // which leaves the slot retryable rather than deciding for the worker.
     AF_TRY(impl_->set_candidate_state_locked(*candidate, CandidateState::ProductionCancelled,
                                              "attempt cancelled: " + reason));
+  } else if (candidate != nullptr && candidate->state == CandidateState::RevalidationRequired) {
+    // Revalidation would otherwise let the output of the cancelled attempt
+    // reach Evaluated after all.
+    AF_TRY(impl_->set_candidate_state_locked(*candidate, CandidateState::Disqualified,
+                                             "attempt cancelled: " + reason));
   }
-  WorkerRecord* worker = impl_->worker_locked(attempt->worker);
-  if (worker != nullptr && worker->active_attempt == id) {
-    worker->state = WorkerState::Ready;
-    worker->state_epoch = impl_->epoch_;
-    worker->active_attempt = AttemptId();
-    worker->active_assignment = AssignmentId();
+  if (WorkerRecord* worker = impl_->worker_locked(attempt->worker); worker != nullptr) {
+    impl_->free_worker_locked(*worker, id);
   }
+  AF_TRY(impl_->fail_exhausted_slots_locked(attempt->population));
   return Status();
 }
 
@@ -1015,15 +1050,23 @@ Status FoundryCore::force_attempt_outcome_unknown(AttemptId id, std::string reas
     return Status(ErrorCode::LateCompletion,
                   "attempt " + id.to_string() + " is already terminal");
   }
+  if (attempt->state == AttemptState::Published || attempt->state == AttemptState::Evaluating) {
+    return Status(ErrorCode::DuplicateResult,
+                  "attempt " + id.to_string() + " published its result, so its outcome is known");
+  }
+  // The caller declares the outcome unknown even when the assignment was only
+  // authorized: it may have been sent by other means.
   impl_->release_attempt_reservations_locked(*attempt);
   AF_TRY(impl_->set_attempt_state_locked(*attempt, AttemptState::OutcomeUnknown, reason));
   impl_->statistics_.attempts_outcome_unknown += 1;
-  CandidateRecord* candidate = impl_->candidate_locked(attempt->candidate);
-  if (candidate != nullptr && (candidate->state == CandidateState::Producing ||
-                               candidate->state == CandidateState::Registered)) {
-    AF_TRY(impl_->set_candidate_state_locked(*candidate, CandidateState::Registered, reason));
+  if (WorkerRecord* worker = impl_->worker_locked(attempt->worker); worker != nullptr) {
+    impl_->free_worker_locked(*worker, id);
   }
-  return Status();
+  if (CandidateRecord* candidate = impl_->candidate_locked(attempt->candidate);
+      candidate != nullptr) {
+    AF_TRY(impl_->return_slot_locked(*candidate, reason));
+  }
+  return impl_->fail_exhausted_slots_locked(attempt->population);
 }
 
 }  // namespace autonomous_foundry

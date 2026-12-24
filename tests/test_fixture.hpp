@@ -61,7 +61,7 @@ struct FoundryFixture {
 /// Deterministic but distinct worker identity for one slot.
 [[nodiscard]] inline WorkerId worker_identity(std::uint32_t slot) {
   return WorkerId::from_raw((static_cast<std::uint64_t>(IdKind::Worker) << 56) | 0x0000C1ull << 32 |
-                            static_cast<std::uint64_t>(slot) + 1ull);
+                            (static_cast<std::uint64_t>(slot) + 1ull));
 }
 
 /// Deterministic but distinct worker boot identity for one slot.

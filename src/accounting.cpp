@@ -93,7 +93,17 @@ Status BudgetLimits::validate() const {
   return Status();
 }
 
+namespace {
+Status undeclared(BudgetKind kind) {
+  return Status(ErrorCode::InvalidArgument,
+                "budget kind " + std::to_string(static_cast<unsigned>(kind)) + " does not exist");
+}
+}  // namespace
+
 Status BudgetLedger::reserve(BudgetKind kind) {
+  if (static_cast<std::size_t>(kind) >= kBudgetKindCount) {
+    return undeclared(kind);
+  }
   Counter& entry = counters_[static_cast<std::size_t>(kind)];
   const std::uint32_t limit = limits_.limit_for(kind);
   if (entry.in_use() >= limit) {
@@ -104,6 +114,9 @@ Status BudgetLedger::reserve(BudgetKind kind) {
 }
 
 Status BudgetLedger::consume(BudgetKind kind) {
+  if (static_cast<std::size_t>(kind) >= kBudgetKindCount) {
+    return undeclared(kind);
+  }
   Counter& entry = counters_[static_cast<std::size_t>(kind)];
   if (entry.reserved == 0) {
     return Status(ErrorCode::IllegalStateTransition,
@@ -115,6 +128,9 @@ Status BudgetLedger::consume(BudgetKind kind) {
 }
 
 Status BudgetLedger::release(BudgetKind kind) {
+  if (static_cast<std::size_t>(kind) >= kBudgetKindCount) {
+    return undeclared(kind);
+  }
   Counter& entry = counters_[static_cast<std::size_t>(kind)];
   if (entry.reserved == 0) {
     return Status(ErrorCode::IllegalStateTransition,
@@ -126,6 +142,9 @@ Status BudgetLedger::release(BudgetKind kind) {
 }
 
 Status BudgetLedger::consume_direct(BudgetKind kind) {
+  if (static_cast<std::size_t>(kind) >= kBudgetKindCount) {
+    return undeclared(kind);
+  }
   Counter& entry = counters_[static_cast<std::size_t>(kind)];
   const std::uint32_t limit = limits_.limit_for(kind);
   if (entry.in_use() >= limit) {

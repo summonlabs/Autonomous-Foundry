@@ -411,15 +411,13 @@ constexpr std::uint64_t kMinInputFileBytes = 12u;
 constexpr std::uint64_t kMinRequirementBytes = 26u;
 constexpr std::uint64_t kMinRankingFactorBytes = 14u;
 constexpr std::uint64_t kMinArtifactRefBytes = 16u;
-constexpr std::uint64_t kMinRankingValueBytes = 35u;
+constexpr std::uint64_t kMinRankingValueBytes = 31u;
 constexpr std::uint64_t kMinRankingEntryBytes = 40u;
 constexpr std::uint64_t kMinExclusionEntryBytes = 18u;
 constexpr std::uint64_t kMinRetentionEntryBytes = 25u;
-constexpr std::uint64_t kMinEvidenceSummaryBytes = 31u;
+constexpr std::uint64_t kMinEvidenceSummaryBytes = 25u;
 constexpr std::uint64_t kMinIdentityBytes = 8u;
 
-// Ceilings stated by the snapshot contract.
-constexpr std::uint32_t kMaxClosureBlockers = 64;
 constexpr std::uint32_t kMaxOutstandingRequirements = 64;
 
 // AF_TRY_ASSIGN binds an existing target, so a fresh local needs its own
@@ -1086,7 +1084,8 @@ Result<PopulationRecord> read_population(Reader& reader) {
                     "PopulationRecord::committed_promotion_request"));
   AF_TRY_ASSIGN(population.status_detail, reader.str());
   AF_TRY(read_strings(reader, "PopulationRecord::closure_blockers",
-                      kMaxClosureBlockers, population.closure_blockers));
+                      static_cast<std::uint32_t>(kMaxClosureBlockers),
+                      population.closure_blockers));
   return population;
 }
 
@@ -1673,24 +1672,6 @@ void write_statistics(Writer& w, const FoundryStatistics& statistics) {
 // Semantic validation of a freshly parsed snapshot
 // ---------------------------------------------------------------------------
 
-/// One labelled value in a per-domain table. Longer values are truncated so a
-/// diagnostic can never be dominated by one hostile string.
-struct DiagnosticValue {
-  const char* label;
-  std::string value;
-};
-
-constexpr std::size_t kMaxDiagnosticValueLength = 256;
-
-[[nodiscard]] std::string truncate_value(std::string value) {
-  if (value.size() <= kMaxDiagnosticValueLength) {
-    return value;
-  }
-  value.resize(kMaxDiagnosticValueLength);
-  value.append("... (truncated)");
-  return value;
-}
-
 void bump_identity_counter(std::array<std::uint32_t, kIdKindCount>& observed, IdKind kind,
                            std::uint64_t raw) {
   const std::size_t index = static_cast<std::size_t>(kind);
@@ -1764,21 +1745,6 @@ Status require_population_ordering(const std::vector<CandidateId>& candidates,
                         " candidate list is not strictly ascending at position " +
                         std::to_string(index) + ": " + candidates[index - 1].to_string() +
                         " is followed by " + candidates[index].to_string());
-    }
-  }
-  return Status();
-}
-
-Status require_all_equal(const char* domain, const char* key, std::string key_value,
-                         const std::vector<DiagnosticValue>& values) {
-  for (std::size_t index = 1; index < values.size(); ++index) {
-    if (values[index].value != values[0].value) {
-      return Status(ErrorCode::PersistenceRejectedContent,
-                    std::string(domain) + " " + std::string(key) + " " + key_value +
-                        " disagrees with itself between two records: field '" +
-                        values[0].label + "' holds '" + truncate_value(values[0].value) +
-                        "' but field '" + values[index].label + "' holds '" +
-                        truncate_value(values[index].value) + "'");
     }
   }
   return Status();
@@ -1878,7 +1844,32 @@ Status validate_semantics(const FoundrySnapshot& snapshot) {
   }
 
   for (const auto& entry : snapshot.populations) {
-    AF_TRY(require_population_ordering(entry.second.candidates, entry.first));
+    const PopulationRecord& population = entry.second;
+    AF_TRY(require_population_ordering(population.candidates, entry.first));
+    const auto missing = [&population](const std::string& what) {
+      return Status(ErrorCode::PersistenceRejectedContent,
+                    "population " + population.id.to_string() + " names " + what +
+                        ", which the snapshot does not hold");
+    };
+    if (snapshot.tasks.find(population.task) == snapshot.tasks.end()) {
+      return missing("task " + population.task.to_string());
+    }
+    if (snapshot.policies.find(population.policy) == snapshot.policies.end()) {
+      return missing("policy " + population.policy.to_string());
+    }
+    for (const CandidateId candidate : population.candidates) {
+      if (snapshot.candidates.find(candidate) == snapshot.candidates.end()) {
+        return missing("candidate " + candidate.to_string());
+      }
+    }
+  }
+  for (const auto& entry : snapshot.candidates) {
+    if (snapshot.populations.find(entry.second.population) == snapshot.populations.end()) {
+      return Status(ErrorCode::PersistenceRejectedContent,
+                    "candidate " + entry.first.to_string() + " names population " +
+                        entry.second.population.to_string() +
+                        ", which the snapshot does not hold");
+    }
   }
 
   const Status lineage_status = snapshot.lineage.validate();
@@ -2089,6 +2080,7 @@ struct LineageKey {
   }
 
   FoundrySnapshot snapshot;
+  bool have_identity = false;
   std::unordered_map<CandidateId, LineageNode> lineage_nodes;
 
   for (std::uint32_t index = 0; index < record_count; ++index) {
@@ -2107,6 +2099,11 @@ struct LineageKey {
 
     switch (record_type) {
       case kRecordIdentityHeader: {
+        if (have_identity) {
+          return Status(ErrorCode::PersistenceRejectedContent,
+                        "snapshot holds two identity headers");
+        }
+        have_identity = true;
         AF_TRY_ASSIGN(snapshot.foundry, record.identity<FoundryId>("snapshot::foundry"));
         AF_TRY_ASSIGN(snapshot.run, record.identity<FoundryRunId>("snapshot::run"));
         AF_TRY_ASSIGN(snapshot.epoch, record.epoch());
@@ -2256,6 +2253,10 @@ struct LineageKey {
                       complete.message());
   }
 
+  if (!have_identity) {
+    return Status(ErrorCode::PersistenceRejectedContent,
+                  "snapshot holds no identity header, so it belongs to no foundry run");
+  }
   snapshot.lineage.restore(std::move(lineage_nodes));
   AF_TRY(validate_semantics(snapshot));
   return snapshot;
@@ -2264,17 +2265,6 @@ struct LineageKey {
 // ---------------------------------------------------------------------------
 // Deep comparison
 // ---------------------------------------------------------------------------
-
-constexpr std::size_t kMaxDifferenceValueLength = 200;
-
-[[nodiscard]] std::string truncate_difference(std::string value) {
-  if (value.size() <= kMaxDifferenceValueLength) {
-    return value;
-  }
-  value.resize(kMaxDifferenceValueLength);
-  value.append("...");
-  return value;
-}
 
 /// Walk two maps in ascending identity order and report the first difference.
 template <typename Map, typename RowEquals>
@@ -2377,8 +2367,10 @@ Result<SnapshotHeader> parse_snapshot_header(std::string_view image) {
 SnapshotStore::SnapshotStore(std::filesystem::path path) : path_(std::move(path)) {}
 
 bool SnapshotStore::exists() const {
+  // A state file that cannot be examined is there: treating it as absent would
+  // start a new run over it.
   std::error_code error;
-  return std::filesystem::exists(path_, error) && !error;
+  return std::filesystem::status(path_, error).type() != std::filesystem::file_type::not_found;
 }
 
 Status SnapshotStore::save(const FoundrySnapshot& snapshot) {

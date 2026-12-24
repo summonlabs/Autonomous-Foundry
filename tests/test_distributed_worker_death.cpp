@@ -125,9 +125,11 @@ AF_TEST_CASE(distributed_worker_death,
   const WorkerId doomed_worker = worker_identity(0x21u, 1u);
   const WorkerId survivor_worker = worker_identity(0x21u, 2u);
 
+  const std::uint64_t before_doomed = current_revision(af_ctx, harness.controller);
   ChildProcess doomed;
   AF_DIST_REQUIRE_OK(af_ctx, spawn_worker(doomed, worker_exe, port.value(), doomed_worker,
                                           workspace, "closed-form", "worker-doomed"));
+  freeze_ready_worker(af_ctx, harness.controller, doomed, before_doomed);
 
   af_ctx.phase("DISPATCH");
   Result<PopulationStateMessage> started =
@@ -377,6 +379,9 @@ AF_TEST_CASE(distributed_worker_death,
   EXPECT_TRUE(af_ctx, first_boot.valid());
   af_ctx.note("first incarnation produced under boot " + first_boot.to_string());
 
+  // The incarnation is Ready again. It is held still, so the attempt it is given
+  // now is in flight until it is killed.
+  AF_DIST_REQUIRE(af_ctx, af_test::freeze_process(worker.pid()), "the worker cannot be frozen");
   af_ctx.phase("DISPATCH");
   AF_DIST_REQUIRE_OK(af_ctx, start_population(af_ctx, harness.controller, second_binding));
 
@@ -451,8 +456,10 @@ AF_TEST_CASE(distributed_worker_death,
     if (!detail.ok()) {
       return false;
     }
+    // Evaluated, not only published: the evaluation counts as well, and the
+    // probes below must not change any counter.
     return detail.value().candidate.attempt != dead_attempt &&
-           candidate_state_at_least_published(detail.value().candidate.state);
+           detail.value().candidate.state == CandidateState::Evaluated;
   });
 
   af_ctx.phase("VERIFY");

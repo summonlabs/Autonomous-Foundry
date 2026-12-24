@@ -24,31 +24,34 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::CreateTask: {
       CreateTaskMessage message;
       AF_TRY_ASSIGN(message, decode_create_task(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       TaskId created;
       AF_TRY_ASSIGN(created, core->define_task(message.task));
       AF_TRY(persist(*core));
       TaskCreatedMessage response;
       response.task = created;
       response.generation = TaskGeneration::first();
-      response.content_digest = message.task.content_digest;
+      response.content_digest = core->task(created).value().content_digest;
       response.detail = "task defined and durably recorded";
       return reply(connection_id, MessageType::TaskCreated, response);
     }
     case MessageType::DefinePolicy: {
       DefinePolicyMessage message;
       AF_TRY_ASSIGN(message, decode_define_policy(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       PolicyId created;
       AF_TRY_ASSIGN(created, core->define_policy(message.policy));
       AF_TRY(persist(*core));
       PolicyDefinedMessage response;
       response.policy = created;
       response.generation = PolicyGeneration::first();
-      response.content_digest = message.policy.content_digest;
+      response.content_digest = core->policy(created).value().content_digest;
       return reply(connection_id, MessageType::PolicyDefined, response);
     }
     case MessageType::CreatePopulation: {
       CreatePopulationMessage message;
       AF_TRY_ASSIGN(message, decode_create_population(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       // A population that names a task or policy the foundry does not hold is
       // refused here rather than becoming a record nothing can ever satisfy.
       AF_TRY(core->task(message.spec.task));
@@ -64,6 +67,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::StartPopulation: {
       StartPopulationMessage message;
       AF_TRY_ASSIGN(message, decode_start_population(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
       AF_TRY(core->start_population(population.id, population.generation));
@@ -80,6 +84,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::ClosePopulation: {
       ClosePopulationMessage message;
       AF_TRY_ASSIGN(message, decode_close_population(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
       AF_TRY(core->close_population(population.id));
@@ -95,6 +100,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::AdvancePopulation: {
       AdvancePopulationMessage message;
       AF_TRY_ASSIGN(message, decode_advance_population(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
       PopulationId successor;
@@ -114,6 +120,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::RequestSelection: {
       RequestSelectionMessage message;
       AF_TRY_ASSIGN(message, decode_request_selection(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
       SelectionDecision prepared;
@@ -132,12 +139,16 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::RequestRetention: {
       RequestRetentionMessage message;
       AF_TRY_ASSIGN(message, decode_request_retention(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
       RetentionDecision prepared;
       AF_TRY_ASSIGN(prepared, core->prepare_retention(population.id));
-      RetentionDecision committed;
-      AF_TRY_ASSIGN(committed, core->commit_retention(prepared));
+      // Asked again for the same selection, the committed decision is returned.
+      RetentionDecision committed = prepared;
+      if (!prepared.committed) {
+        AF_TRY_ASSIGN(committed, core->commit_retention(prepared));
+      }
       AF_TRY(persist(*core));
       RetentionDecisionMessage response;
       response.decision = committed;
@@ -146,6 +157,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::RequestPromotion: {
       RequestPromotionMessage message;
       AF_TRY_ASSIGN(message, decode_request_promotion(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
       PromotionRequest request;
@@ -181,9 +193,17 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::RequestRevalidation: {
       RequestRevalidationMessage message;
       AF_TRY_ASSIGN(message, decode_request_revalidation(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
-      AF_TRY(core->request_population_revalidation(population.id, message.reason));
+      // The first request withdraws the authority of the population. For a
+      // population that awaits revalidation, after a request or after a
+      // coordinator restart, the request is the explicit revalidation itself.
+      if (population.state == PopulationState::RevalidationRequired) {
+        AF_TRY(core->revalidate_population(population.id, population.generation, message.reason));
+      } else {
+        AF_TRY(core->request_population_revalidation(population.id, message.reason));
+      }
       AF_TRY(persist(*core));
       const PopulationRecord current = core->population(population.id).value();
       RevalidationAppliedMessage response;
@@ -191,14 +211,25 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
       response.generation = current.generation;
       response.state = current.state;
       response.detail = current.status_detail;
+      wake_pump();
       return reply(connection_id, MessageType::RevalidationApplied, response);
     }
     case MessageType::CancelAttemptRequest: {
       CancelAttemptRequestMessage message;
       AF_TRY_ASSIGN(message, decode_cancel_attempt_request(frame.payload));
+      AF_TRY(check_controller(connection_id, message.authority.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, named_population(message.authority));
-      (void)population;
+      AttemptRecord named;
+      AF_TRY_ASSIGN(named, core->attempt(message.attempt));
+      if (named.population != population.id) {
+        return Status(ErrorCode::StaleAuthority,
+                      "attempt " + named.id.to_string() + " belongs to population " +
+                          named.population.to_string() + ", not to the one the request names");
+      }
+      if (message.attempt_generation.valid()) {
+        AF_TRY(check_attempt_generation(message.attempt_generation, named.generation));
+      }
       AF_TRY(core->cancel_attempt(message.attempt, message.reason));
       AF_TRY(persist(*core));
       const AttemptRecord cancelled = core->attempt(message.attempt).value();
@@ -217,6 +248,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
       const std::lock_guard<std::recursive_mutex> durability(durability_mutex);
       QueryPopulationMessage message;
       AF_TRY_ASSIGN(message, decode_query_population(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       PopulationRecord population;
       AF_TRY_ASSIGN(population, core->population(message.population));
       PopulationDetailMessage response;
@@ -234,6 +266,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
       const std::lock_guard<std::recursive_mutex> durability(durability_mutex);
       QueryCandidateMessage message;
       AF_TRY_ASSIGN(message, decode_query_candidate(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       CandidateRecord candidate;
       AF_TRY_ASSIGN(candidate, core->candidate(message.candidate));
       CandidateDetailMessage response;
@@ -244,6 +277,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::QueryLineage: {
       QueryLineageMessage message;
       AF_TRY_ASSIGN(message, decode_query_lineage(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       LineageDetailMessage response;
       const std::vector<LineageNode> nodes = core->lineage_nodes();
       if (!message.root.valid()) {
@@ -268,10 +302,10 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
         cursor = node->parents.front();
       }
       std::reverse(path.begin(), path.end());
-      // The path was built from the candidate upwards, so the first element is
-      // the candidate itself.
-      if (!path.empty() && path.front() == root.id) {
-        path.erase(path.begin());
+      // The path was built from the candidate upwards and then reversed, so the
+      // last element is the candidate itself.
+      if (!path.empty() && path.back() == root.id) {
+        path.pop_back();
       }
       for (const CandidateId id : path) {
         const auto node = std::find_if(
@@ -293,6 +327,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
       const std::lock_guard<std::recursive_mutex> durability(durability_mutex);
       QueryStatisticsMessage message;
       AF_TRY_ASSIGN(message, decode_query_statistics(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       StatisticsDetailMessage response;
       response.statistics = core->statistics();
       response.revision = core->revision();
@@ -303,6 +338,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::QueryAudit: {
       QueryAuditMessage message;
       AF_TRY_ASSIGN(message, decode_query_audit(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       AuditDetailMessage response;
       response.violations = core->audit();
       return reply(connection_id, MessageType::AuditDetail, response);
@@ -310,6 +346,7 @@ Status FoundryCoordinator::Impl::handle_controller_message(const std::uint64_t c
     case MessageType::ShutdownCoordinator: {
       ShutdownCoordinatorMessage message;
       AF_TRY_ASSIGN(message, decode_shutdown_coordinator(frame.payload));
+      AF_TRY(check_controller(connection_id, message.session));
       // The protocol has no distinct shutdown acknowledgement body: the
       // acknowledgement is the ControlAck body sent under ShutdownAck.
       ControlAckMessage ack;

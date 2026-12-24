@@ -248,15 +248,6 @@ class ProblemLog {
   return true;
 }
 
-[[nodiscard]] bool contains_id(const std::vector<CandidateId>& values, CandidateId probe) {
-  for (const CandidateId value : values) {
-    if (value == probe) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /// One observed selection decision must be a total, gated ranking.
 void check_decision(FoundryCore& core, TaskId task_id, PopulationId population_id,
                     const SelectionDecision& decision, ProblemLog& problems) {

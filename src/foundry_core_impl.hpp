@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -77,6 +79,11 @@ class FoundryCore::Impl {
   std::unordered_map<PromotionRequestId, PromotionRequest> promotion_requests_;
   std::unordered_map<PopulationId, BudgetLedger> ledgers_;
   LineageGraph lineage_;
+
+  /// Incarnations this coordinator has seen being replaced, as (worker, boot).
+  /// Not durable: a retired boot that produced work is also recognised by the
+  /// attempts that carry it.
+  std::set<std::pair<std::uint64_t, std::uint64_t>> retired_boots_;
   FoundryStatistics statistics_;
 
   // -- small helpers (lock held) -------------------------------------------
@@ -102,6 +109,10 @@ class FoundryCore::Impl {
   [[nodiscard]] AttemptRecord* attempt_locked(AttemptId id) {
     const auto found = attempts_.find(id);
     return found == attempts_.end() ? nullptr : &found->second;
+  }
+  [[nodiscard]] const BudgetLedger* ledger_locked(PopulationId id) const {
+    const auto found = ledgers_.find(id);
+    return found == ledgers_.end() ? nullptr : &found->second;
   }
   [[nodiscard]] WorkerRecord* worker_locked(WorkerId id) {
     const auto found = workers_.find(id);
@@ -144,6 +155,14 @@ class FoundryCore::Impl {
     std::vector<EvaluationRecord> evaluations;
   };
   [[nodiscard]] SelectionCanonicalInputs selection_canonical_inputs_locked(PopulationId id) const;
+
+  /// The decision current state leads to. Preparing returns it, and committing
+  /// compares a presented decision with it, so only a decision the runtime
+  /// itself would derive can be committed.
+  [[nodiscard]] Result<SelectionDecision> derive_selection_locked(
+      const PopulationRecord& source) const;
+  [[nodiscard]] Result<RetentionDecision> derive_retention_locked(
+      const PopulationRecord& source, const SelectionDecision& selection) const;
 
   /// The single authority gate every path that can create candidate evidence
   /// passes through. A population that has left the live lifecycle owns no
@@ -192,7 +211,28 @@ class FoundryCore::Impl {
   /// Validate the full operation authority of a mutating worker message.
   Status validate_worker_operation_locked(const WorkerOperationAuthority& authority);
 
-  /// Release every reservation an attempt still holds.
+  /// End an attempt its worker can no longer finish. An assignment that was
+  /// never sent is cancelled, one in flight has an unknown outcome, and a
+  /// published result is left alone. The candidate slot is returned.
+  Status end_lost_attempt_locked(AttemptRecord& attempt, const std::string& reason);
+
+  /// Return a slot without output: retryable while the budget and the attempt
+  /// limit allow another attempt, failed otherwise.
+  Status return_slot_locked(CandidateRecord& candidate, const std::string& reason);
+  [[nodiscard]] bool slot_can_be_attempted_locked(const CandidateRecord& candidate) const;
+
+  /// Fail the waiting slots of a population whose budget allows no further
+  /// attempt. They could never be produced and would block closure for good.
+  Status fail_exhausted_slots_locked(PopulationId id);
+
+  void free_worker_locked(WorkerRecord& worker, AttemptId attempt);
+
+  /// True when the task was revised after the population was bound to it. No
+  /// result can be accepted for such a population any more.
+  [[nodiscard]] bool task_was_revised_locked(const PopulationRecord& population) const;
+
+  /// Resolve every reservation an attempt still holds: work that was dispatched
+  /// is spent, an assignment that never left is given back.
   void release_attempt_reservations_locked(AttemptRecord& attempt);
 
   // -- population construction (lock held) ---------------------------------
@@ -229,5 +269,9 @@ class FoundryCore::Impl {
 /// Numeric rendering used inside canonical encodings. Locale independent and
 /// exact: the shortest representation that round-trips the double.
 [[nodiscard]] std::string canonical_double(double value);
+
+/// Diagnostic text as it may be stored: a longer one could be written into a
+/// snapshot but not be read back.
+[[nodiscard]] std::string bounded_detail(std::string text);
 
 }  // namespace autonomous_foundry

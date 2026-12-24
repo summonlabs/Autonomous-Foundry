@@ -265,24 +265,32 @@ class CaseRegistrar {
 // C4127 fires when a case asserts on a compile-time constant expression, which
 // is a legitimate thing for a test to do, so it is suspended for the guard and
 // restored immediately afterwards.
+#if defined(_MSC_VER)
+#define AF_ALLOW_CONSTANT_CONDITION __pragma(warning(push)) __pragma(warning(disable : 4127))
+#define AF_END_ALLOW __pragma(warning(pop))
+#else
+#define AF_ALLOW_CONSTANT_CONDITION
+#define AF_END_ALLOW
+#endif
+
 #define EXPECT_TRUE(af_context, expr)                                                      \
   do {                                                                                     \
-    __pragma(warning(push)) __pragma(warning(disable : 4127))                              \
+    AF_ALLOW_CONSTANT_CONDITION                                                            \
     if (!(expr)) {                                                                         \
       (af_context).fail_at(__FILE__, __LINE__,                                             \
                            std::string("EXPECT_TRUE(" #expr ") evaluated false"));         \
     }                                                                                      \
-    __pragma(warning(pop))                                                                 \
+    AF_END_ALLOW                                                                           \
   } while (false)
 
 #define EXPECT_FALSE(af_context, expr)                                                     \
   do {                                                                                     \
-    __pragma(warning(push)) __pragma(warning(disable : 4127))                              \
+    AF_ALLOW_CONSTANT_CONDITION                                                            \
     if ((expr)) {                                                                          \
       (af_context).fail_at(__FILE__, __LINE__,                                             \
                            std::string("EXPECT_FALSE(" #expr ") evaluated true"));         \
     }                                                                                      \
-    __pragma(warning(pop))                                                                 \
+    AF_END_ALLOW                                                                           \
   } while (false)
 
 // Both operands are materialised before they are compared. The left operand is
@@ -428,6 +436,11 @@ namespace af_test {
 
 /// Transient directory created below the runtime transient root and removed
 /// when the case ends, including on the failure path.
+/// Stop a process from running without ending it. Its connection stays open, so
+/// work that is given to it stays in flight for as long as a case needs. Killing
+/// it still works.
+[[nodiscard]] bool freeze_process(std::uint32_t process_id);
+
 class TempDirectory {
  public:
   /// Create a fresh unique directory. Throws TestFailure when the runtime

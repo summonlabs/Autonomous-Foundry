@@ -316,15 +316,17 @@ AF_TEST_CASE(distributed_coordinator_restart,
   Result<TaskSpec> reference =
       reference_task(0x32u, placeholder_policy_id(0x32u), PolicyGeneration::first(), 4u);
   AF_DIST_REQUIRE_OK(af_ctx, reference);
-  // The input payload is what keeps the attempt in flight long enough for the
-  // kill to land on it deterministically.
+  // An assignment of realistic size. The worker itself is held still below, so
+  // the kill always lands on an attempt in flight.
   add_bulk_inputs(reference.value(), 24u, 128u * 1024u);
   build_population(af_ctx, first_controller, fixture, 0x32u, reference.value(), 4u, 1u, 1u);
 
   const WorkerId durable_worker = worker_identity(0x32u, 1u);
+  const std::uint64_t before_worker = current_revision(af_ctx, first_controller);
   ChildProcess worker;
   AF_DIST_REQUIRE_OK(af_ctx, spawn_worker(worker, worker_exe, fixture.port, durable_worker,
                                           fixture.workspace, "closed-form", "worker-in-flight"));
+  freeze_ready_worker(af_ctx, first_controller, worker, before_worker);
 
   af_ctx.phase("DISPATCH");
   AF_DIST_REQUIRE_OK(af_ctx, start_population(af_ctx, first_controller, fixture.binding));

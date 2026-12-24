@@ -648,7 +648,12 @@ namespace {
   }
   if (options.command == "show-evaluations") {
     AF_CLI_TRY(identity_operand(options, 0, "show-evaluations", &raw));
-    print_evaluation_report(std::cout, *core, StrongId<CandidateIdTag>::from_raw(raw));
+    const Result<CandidateRecord> record =
+        core->candidate(StrongId<CandidateIdTag>::from_raw(raw));
+    if (!record.ok()) {
+      return report_rejected("show-evaluations", record.status());
+    }
+    print_evaluation_report(std::cout, *core, record.value().id);
     return kExitOk;
   }
   if (options.command == "show-retained") {
@@ -686,6 +691,10 @@ namespace {
     if (!options.operands.empty()) {
       AF_CLI_TRY(identity_operand(options, 0, "show-lineage", &raw));
       root = StrongId<CandidateIdTag>::from_raw(raw);
+      const Result<CandidateRecord> record = core->candidate(root);
+      if (!record.ok()) {
+        return report_rejected("show-lineage", record.status());
+      }
     }
     print_lineage_report(std::cout, *core, root);
     return kExitOk;
@@ -778,6 +787,8 @@ class ControllerLink {
   void close() {
     if (connection_) {
       connection_->request_close(Status(ErrorCode::ConnectionClosed, "cli is finished"));
+      // The callbacks refer to this object, so it waits until none can run.
+      connection_->join();
       connection_.reset();
     }
   }
@@ -1456,13 +1467,20 @@ int main(int argc, char** argv) {
     print_usage(std::cout);
     return kExitOk;
   }
-  if (options.command == "run-reference-demo") {
-    return run_reference_demo(options);
-  }
   if (!command_is_known(options.command)) {
     std::cerr << "af_cli: unknown command '" << options.command << "'\n";
     print_usage(std::cerr);
     return kExitUsage;
+  }
+  const std::size_t accepted =
+      options.command.rfind("show-", 0) == 0 || options.command == "explain-selection" ? 1u : 0u;
+  if (options.operands.size() > accepted) {
+    std::cerr << "af_cli: '" << options.command << "' does not take the argument '"
+              << options.operands[accepted] << "'\n";
+    return kExitUsage;
+  }
+  if (options.command == "run-reference-demo") {
+    return run_reference_demo(options);
   }
   if (!options.state_path.empty()) {
     return run_offline(options);

@@ -252,10 +252,15 @@ Result<ReferenceToolchain> resolve_reference_toolchain() {
       toolchain.flavour == "msvc" ? std::vector<std::string>{"cl.exe"}
                                   : std::vector<std::string>{"c++", "g++", "clang++"};
 
+#if defined(_WIN32)
+  constexpr char kPathSeparator = ';';
+#else
+  constexpr char kPathSeparator = ':';
+#endif
   const std::string path_value = read_env("PATH");
   std::size_t begin = 0;
   while (begin <= path_value.size()) {
-    const std::size_t end = path_value.find(';', begin);
+    const std::size_t end = path_value.find(kPathSeparator, begin);
     const std::size_t stop = end == std::string::npos ? path_value.size() : end;
     const std::string directory = path_value.substr(begin, stop - begin);
     if (!directory.empty()) {
@@ -320,7 +325,11 @@ EvaluationResult CompileAndRunEvaluator::evaluate(const EvaluationRequest& reque
   auto compiled = compile_candidate(request, reference_test_harness_source(), binary_name,
                                     &compile_result);
   if (!compiled.ok()) {
-    result.outcome = EvaluationOutcome::Fail;
+    // Only a compiler that ran and refused the source says something about the
+    // candidate. Everything else is a failure of the evaluation.
+    result.outcome = compile_result.exited && compile_result.exit_code != 0
+                         ? EvaluationOutcome::Fail
+                         : EvaluationOutcome::Error;
     result.diagnostics = "compile stage failed: " + compiled.status().message() +
                          " | compiler stdout: " + sanitize_output(compile_result.standard_output) +
                          " | compiler stderr: " + sanitize_output(compile_result.standard_error);

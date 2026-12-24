@@ -39,6 +39,34 @@ Status FoundryCore::recover(FoundrySnapshot snapshot) {
                   "the coordinator epoch cannot advance beyond its numeric limit");
   }
 
+  // Identity allocation resumes from the durable counters so that no identity
+  // that already exists can ever be issued again.
+  //
+  // The declared counter is a lower bound, never the whole truth. Two cases
+  // make it too low to be used as it stands:
+  //
+  //   * worker and worker-boot identities are minted by the peer, not by the
+  //     coordinator allocator, so those declared counters are legitimately zero
+  //     while the restored tables hold live peer identities;
+  //   * an embedder may hand recover() a snapshot it built itself, in which
+  //     case the declared counters are whatever that caller wrote.
+  //
+  // Seeding every domain with the highest counter the restored state actually
+  // contains is the one rule that holds in both cases. It is also what keeps a
+  // recovered core's own snapshot readable: a core whose allocator sat below an
+  // identity it already held would emit an image its own validator must refuse,
+  // which is exactly the durability hole this closes. The tables are read here,
+  // before they are moved into place.
+  const std::array<std::uint32_t, kIdKindCount> restored_counters =
+      observed_identity_counters(snapshot);
+  IdAllocator allocator(snapshot.id_salt == 0 ? impl_->ids_.salt() : snapshot.id_salt);
+  for (std::size_t index = 1; index < kIdKindCount; ++index) {
+    AF_TRY(allocator.restore_counter(
+        static_cast<IdKind>(index),
+        std::max(snapshot.id_counters[index], restored_counters[index])));
+  }
+  impl_->ids_ = allocator;
+  impl_->retired_boots_.clear();
   impl_->foundry_ = snapshot.foundry.valid() ? snapshot.foundry : impl_->foundry_;
   impl_->run_ = snapshot.run.valid() ? snapshot.run : impl_->run_;
   impl_->epoch_ = *next_epoch;
@@ -56,37 +84,8 @@ Status FoundryCore::recover(FoundrySnapshot snapshot) {
   impl_->retentions_ = std::move(snapshot.retentions);
   impl_->promotion_requests_ = std::move(snapshot.promotion_requests);
   impl_->ledgers_ = std::move(snapshot.ledgers);
-  impl_->lineage_.restore(std::move(snapshot.lineage.nodes()));
+  impl_->lineage_.restore(snapshot.lineage.nodes());
   impl_->statistics_ = snapshot.statistics;
-
-  // Identity allocation resumes from the durable counters so that no identity
-  // that already exists can ever be issued again.
-  //
-  // The declared counter is a lower bound, never the whole truth. Two cases
-  // make it too low to be used as it stands:
-  //
-  //   * worker and worker-boot identities are minted by the peer, not by the
-  //     coordinator allocator, so those declared counters are legitimately zero
-  //     while the restored tables hold live peer identities;
-  //   * an embedder may hand recover() a snapshot it built itself, in which
-  //     case the declared counters are whatever that caller wrote.
-  //
-  // Seeding every domain with the highest counter the restored state actually
-  // contains is the one rule that holds in both cases. It is also what keeps a
-  // recovered core's own snapshot readable: a core whose allocator sat below an
-  // identity it already held would emit an image its own validator must refuse,
-  // which is exactly the durability hole this closes.
-  const std::array<std::uint32_t, kIdKindCount> restored_counters =
-      observed_identity_counters(snapshot);
-
-  impl_->ids_ = IdAllocator(snapshot.id_salt == 0 ? impl_->ids_.salt() : snapshot.id_salt);
-  for (std::size_t index = 1; index < kIdKindCount; ++index) {
-    std::uint32_t seed = snapshot.id_counters[index];
-    if (restored_counters[index] > seed) {
-      seed = restored_counters[index];
-    }
-    AF_TRY(impl_->ids_.restore_counter(static_cast<IdKind>(index), seed));
-  }
 
   // 1. Live worker authority does not survive. A recovered worker is offline
   // and must present a fresh session before it may act.
@@ -138,9 +137,13 @@ Status FoundryCore::recover(FoundrySnapshot snapshot) {
         }
       }
       if (!open) {
-        candidate.state = CandidateState::Registered;
+        const bool retryable = impl_->slot_can_be_attempted_locked(candidate);
+        candidate.state =
+            retryable ? CandidateState::Registered : CandidateState::ProductionFailed;
         candidate.state_changed_epoch = impl_->epoch_;
-        candidate.failure_reason = "coordinator restarted; the candidate slot is retryable";
+        candidate.failure_reason =
+            retryable ? "coordinator restarted; the candidate slot is retryable"
+                      : "coordinator restarted; the budget allows no further attempt";
       }
     } else if (candidate.state == CandidateState::Published ||
                candidate.state == CandidateState::Evaluating) {

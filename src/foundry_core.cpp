@@ -14,6 +14,7 @@
 #include "autonomous_foundry/artifact.hpp"
 #include "autonomous_foundry/authority.hpp"
 #include "autonomous_foundry/hash.hpp"
+#include "autonomous_foundry/limits.hpp"
 
 namespace autonomous_foundry {
 
@@ -32,6 +33,13 @@ std::string canonical_double(double value) {
     return "0";
   }
   return std::string(buffer, converted.ptr);
+}
+
+std::string bounded_detail(std::string text) {
+  if (text.size() > kMaxDiagnosticsLength) {
+    text.resize(kMaxDiagnosticsLength);
+  }
+  return text;
 }
 
 namespace {
@@ -227,6 +235,7 @@ std::uint32_t FoundryCore::Impl::count_candidates_with_artifacts_locked(Populati
 
 Status FoundryCore::Impl::set_population_state_locked(PopulationRecord& record,
                                                      PopulationState next, std::string detail) {
+  detail = bounded_detail(std::move(detail));
   if (record.state == next) {
     record.status_detail = std::move(detail);
     return Status();
@@ -262,7 +271,7 @@ Status FoundryCore::Impl::set_candidate_state_locked(CandidateRecord& record, Ca
   if (next == CandidateState::ProductionFailed || next == CandidateState::ProductionCancelled ||
       next == CandidateState::Disqualified || next == CandidateState::Superseded ||
       next == CandidateState::Retired) {
-    record.failure_reason = std::move(reason);
+    record.failure_reason = bounded_detail(std::move(reason));
   }
   touch();
   return Status();
@@ -280,7 +289,7 @@ Status FoundryCore::Impl::set_attempt_state_locked(AttemptRecord& record, Attemp
                       std::string(attempt_state_name(record.state)));
   }
   record.state = next;
-  record.failure_detail = std::move(detail);
+  record.failure_detail = bounded_detail(std::move(detail));
   if (attempt_state_is_terminal(next)) {
     record.terminal_epoch = epoch_;
   }
@@ -397,21 +406,114 @@ void FoundryCore::Impl::release_attempt_reservations_locked(AttemptRecord& attem
   }
   BudgetLedger* ledger = ledger_locked(attempt.population);
   if (ledger != nullptr) {
-    // authorize_attempt opens every quantity the attempt may spend, so releasing
-    // only one of them leaks the rest for the lifetime of the population: every
-    // abandonment path (cancellation, failure, disconnect, incarnation
-    // replacement, recovery) would leave CandidateAttempts and
-    // WorkerAssignments reserved forever and the population could never close.
-    // A release resolves one reservation per kind, exactly as publish_candidate
-    // consumes them.
-    (void)ledger->release(BudgetKind::CandidateAttempts);
-    (void)ledger->release(BudgetKind::WorkerAssignments);
-    (void)ledger->release(BudgetKind::ActiveAttempts);
+    // authorize_attempt opens every quantity the attempt may spend, so
+    // resolving only one of them leaks the rest for the lifetime of the
+    // population. An attempt that reached a worker is spent whatever became of
+    // it, otherwise failures would never count and the retry budget would limit
+    // nothing. One that was never sent spent nothing.
+    const bool spent =
+        attempt.state == AttemptState::Dispatched || attempt.state == AttemptState::Running;
+    const auto resolve = [ledger, spent](BudgetKind kind) {
+      (void)(spent ? ledger->consume(kind) : ledger->release(kind));
+    };
+    resolve(BudgetKind::CandidateAttempts);
+    resolve(BudgetKind::WorkerAssignments);
     if (attempt.retry_index > 0) {
-      (void)ledger->release(BudgetKind::Retries);
+      resolve(BudgetKind::Retries);
     }
+    // The number of attempts in flight at once is a concurrency limit.
+    (void)ledger->release(BudgetKind::ActiveAttempts);
   }
   attempt.holds_reservation = false;
+}
+
+bool FoundryCore::Impl::slot_can_be_attempted_locked(const CandidateRecord& candidate) const {
+  if (candidate.attempt_count >= kMaxAttemptsPerCandidate) {
+    return false;
+  }
+  const BudgetLedger* ledger = ledger_locked(candidate.population);
+  if (ledger == nullptr) {
+    return false;
+  }
+  // Only what is spent for good counts: a reservation may still be given back.
+  const auto left = [ledger](BudgetKind kind) {
+    return ledger->counter(kind).consumed < ledger->limits().limit_for(kind);
+  };
+  return left(BudgetKind::CandidateAttempts) && left(BudgetKind::WorkerAssignments) &&
+         (candidate.attempt_count == 0 || left(BudgetKind::Retries));
+}
+
+Status FoundryCore::Impl::return_slot_locked(CandidateRecord& candidate,
+                                             const std::string& reason) {
+  if (candidate.state != CandidateState::Producing &&
+      candidate.state != CandidateState::Registered) {
+    return Status();
+  }
+  return set_candidate_state_locked(candidate,
+                                    slot_can_be_attempted_locked(candidate)
+                                        ? CandidateState::Registered
+                                        : CandidateState::ProductionFailed,
+                                    reason);
+}
+
+Status FoundryCore::Impl::fail_exhausted_slots_locked(PopulationId id) {
+  for (const CandidateId candidate_id : ordered_candidates_locked(id)) {
+    CandidateRecord* candidate = candidate_locked(candidate_id);
+    if (candidate == nullptr || candidate->state != CandidateState::Registered ||
+        slot_can_be_attempted_locked(*candidate)) {
+      continue;
+    }
+    AF_TRY(set_candidate_state_locked(*candidate, CandidateState::ProductionFailed,
+                                      "the budget allows no further attempt for this slot"));
+  }
+  return Status();
+}
+
+void FoundryCore::Impl::free_worker_locked(WorkerRecord& worker, AttemptId attempt) {
+  if (worker.active_attempt != attempt) {
+    return;
+  }
+  if (worker.state == WorkerState::Busy) {
+    worker.state = WorkerState::Ready;
+    worker.state_epoch = epoch_;
+  }
+  worker.active_attempt = AttemptId();
+  worker.active_attempt_generation = AttemptGeneration();
+  worker.active_assignment = AssignmentId();
+}
+
+Status FoundryCore::Impl::end_lost_attempt_locked(AttemptRecord& attempt,
+                                                  const std::string& reason) {
+  if (attempt_state_is_terminal(attempt.state)) {
+    return Status();
+  }
+  // A result that was already published and committed is not in flight: its
+  // outcome is known, and evaluation completes it without the worker.
+  if (attempt.state == AttemptState::Published || attempt.state == AttemptState::Evaluating) {
+    return Status();
+  }
+  const bool sent =
+      attempt.state == AttemptState::Dispatched || attempt.state == AttemptState::Running;
+  release_attempt_reservations_locked(attempt);
+  AF_TRY(set_attempt_state_locked(
+      attempt, sent ? AttemptState::OutcomeUnknown : AttemptState::Cancelled, reason));
+  if (sent) {
+    statistics_.attempts_outcome_unknown += 1;
+  } else {
+    statistics_.attempts_cancelled += 1;
+  }
+  if (WorkerRecord* worker = worker_locked(attempt.worker); worker != nullptr) {
+    free_worker_locked(*worker, attempt.id);
+  }
+  if (CandidateRecord* candidate = candidate_locked(attempt.candidate); candidate != nullptr) {
+    AF_TRY(return_slot_locked(*candidate, reason));
+  }
+  return fail_exhausted_slots_locked(attempt.population);
+}
+
+bool FoundryCore::Impl::task_was_revised_locked(const PopulationRecord& population) const {
+  const TaskSpec* task = task_locked(population.task);
+  return task == nullptr || task->generation != population.task_generation;
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +876,8 @@ std::vector<std::string> FoundryCore::closure_blockers(PopulationId id) const {
   }
   if (!population->retention_committed) {
     blockers.push_back("no retention decision has been committed");
+  } else if (population->retention_selection_generation != population->committed_selection) {
+    blockers.push_back("the committed retention decision belongs to an earlier selection");
   }
   if (population->require_promotion_request && !population->committed_promotion_request.valid()) {
     blockers.push_back("promotion eligibility is unresolved");
